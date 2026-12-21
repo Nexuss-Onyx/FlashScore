@@ -56,6 +56,7 @@ import { AppStatusStrip } from './components/AppStatusStrip';
 import { DesktopPrefsButton } from './components/DesktopPrefsButton';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { BrandMark, TeamBadge } from './components/Icons';
+import { LoadingSpinner } from './components/LoadingSpinner';
 import { MatchCenter } from './components/MatchCenter';
 import { MatchListPanel, type StatusFilter } from './components/MatchListPanel';
 import type { NewsNavMode } from './components/NewsView';
@@ -79,12 +80,8 @@ const StandingsTable = lazy(() =>
 
 function ViewFallback() {
   return (
-    <main className="flex-1 overflow-y-auto p-6">
-      <div className="max-w-5xl mx-auto space-y-4">
-        <div className="h-8 w-48 rounded-lg skeleton-shimmer" />
-        <div className="h-64 rounded-xl skeleton-shimmer" />
-        <div className="h-40 rounded-xl skeleton-shimmer" />
-      </div>
+    <main className="flex-1 flex items-center justify-center p-6">
+      <LoadingSpinner label="Loading..." centered />
     </main>
   );
 }
@@ -116,6 +113,7 @@ export default function App() {
 
   const [allMatches, setAllMatches] = useState<MatchListItem[]>([]);
   const [scoresLoading, setScoresLoading] = useState<boolean>(true);
+  const [scoresRetrying, setScoresRetrying] = useState<boolean>(false);
   const [scoresError, setScoresError] = useState<string | null>(null);
   const [serverDown, setServerDown] = useState<boolean>(false);
   const [perfMode, setPerfMode] = useState<PerfMode>(() => loadPerfMode());
@@ -195,6 +193,7 @@ export default function App() {
   const detailCacheRef = useRef<Map<string, MatchDetailPayload>>(new Map());
   const prefetchingRef = useRef<Set<string>>(new Set());
   const scoresInFlightRef = useRef<boolean>(false);
+  const scoresConsecFailRef = useRef<number>(0);
   const requestedPhotosRef = useRef<Set<string>>(new Set());
   const liveChannelsLoadedRef = useRef<boolean>(false);
   const scoresRetryTimerRef = useRef<number | null>(null);
@@ -222,8 +221,10 @@ export default function App() {
     async (dateKey: string, silent = false, forceFresh = false, isRetry = false) => {
       if (silent && scoresInFlightRef.current) return;
       scoresInFlightRef.current = true;
-      if (!silent) setScoresLoading(true);
-      setScoresError(null);
+      if (!silent) {
+        setScoresLoading(true);
+        setScoresError(null);
+      }
       try {
         const qs = `date=${encodeURIComponent(dateKey)}&league=all${forceFresh ? '&fresh=1' : ''}`;
         const res = await fetch(`/api/scores?${qs}`);
@@ -234,21 +235,25 @@ export default function App() {
         const accept = shouldAcceptScoresPayload(allMatchesRef.current, data, LEAGUES.length);
 
         if (!accept) {
-          if (allMatchesRef.current.length === 0) {
-            setScoresError('Live data source is temporarily slow. Retrying...');
-          }
-          if (!isRetry) {
+          if (!isRetry && allMatchesRef.current.length === 0) {
+            setScoresRetrying(true);
             if (scoresRetryTimerRef.current) window.clearTimeout(scoresRetryTimerRef.current);
             scoresRetryTimerRef.current = window.setTimeout(() => {
-              void fetchScores(dateKey, allMatchesRef.current.length > 0, false, true);
-            }, 2_000);
+              void fetchScores(dateKey, false, true, true);
+            }, 1_400);
           } else if (allMatchesRef.current.length === 0 && totalFail) {
-            setScoresError('Could not load fixtures right now.');
+            setScoresRetrying(false);
+            setScoresError('Unable to load fixtures right now.');
+          } else {
+            setScoresRetrying(false);
           }
           return;
         }
 
+        scoresConsecFailRef.current = 0;
         setAllMatches(data.matches);
+        setScoresError(null);
+        setScoresRetrying(false);
         setServerDown(false);
 
         // Auto-select first live (or first available) match on initial desktop load
@@ -258,15 +263,21 @@ export default function App() {
           setActiveMatchTab(getDefaultMatchTab(initial.state));
         }
       } catch {
-        setServerDown(true);
-        if (!silent && allMatchesRef.current.length === 0) {
-          setScoresError('Could not load fixtures right now.');
+        scoresConsecFailRef.current += 1;
+        if (scoresConsecFailRef.current >= 2) {
+          setServerDown(true);
         }
         if (!isRetry && allMatchesRef.current.length === 0) {
+          setScoresRetrying(true);
           if (scoresRetryTimerRef.current) window.clearTimeout(scoresRetryTimerRef.current);
           scoresRetryTimerRef.current = window.setTimeout(() => {
             void fetchScores(dateKey, false, true, true);
-          }, 2_000);
+          }, 1_400);
+        } else {
+          setScoresRetrying(false);
+          if (!silent && allMatchesRef.current.length === 0) {
+            setScoresError('Unable to load fixtures right now.');
+          }
         }
       } finally {
         scoresInFlightRef.current = false;
@@ -1047,9 +1058,9 @@ export default function App() {
   };
 
   return (
-    <div className="h-screen flex flex-col bg-[#0A0A0C] text-[#F5F5F7] overflow-hidden">
+    <div className="h-screen h-dvh flex flex-col bg-[#0A0A0C] text-[#F5F5F7] overflow-hidden">
       {/* Top Bar Contract: 3 clean single-row zones */}
-      <header className="h-14 shrink-0 border-b border-white/[0.08] bg-[#0A0A0C]/95 backdrop-blur-md px-4 lg:px-5 flex items-center justify-between gap-4 z-30">
+      <header className="min-h-[56px] pt-[env(safe-area-inset-top,0px)] shrink-0 border-b border-white/[0.08] bg-[#0A0A0C]/95 backdrop-blur-md px-4 lg:px-5 flex items-center justify-between gap-4 z-30">
         {/* Zone 1: Brand Wordmark */}
         <button
           type="button"
@@ -1294,7 +1305,7 @@ export default function App() {
             </div>
 
             <div className="rounded-xl border border-white/[0.08] bg-[#111114] p-4 sm:p-6">
-              <Suspense fallback={<div className="h-64 rounded-xl skeleton-shimmer" />}>
+              <Suspense fallback={<LoadingSpinner label="Loading standings..." centered />}>
                 <StandingsTable
                   standings={standingsCache[tableLeague] || null}
                   loading={standingsLoading}
@@ -1436,7 +1447,7 @@ export default function App() {
 
             <MatchListPanel
               matches={leagueAndSearchFiltered}
-              loading={scoresLoading}
+              loading={scoresLoading || (scoresRetrying && allMatches.length === 0)}
               error={scoresError}
               todayKey={todayKey}
               selectedDate={selectedDate}
@@ -1567,7 +1578,7 @@ export default function App() {
 
       {/* Mobile Bottom Thumb Navigation (<= 15% viewport height cap: 60px / 844px = 7.1%) */}
       <nav
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-[60px] bg-[#0D0D10]/95 backdrop-blur-md border-t border-white/[0.08] grid grid-cols-5 items-center"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 min-h-[60px] pb-[env(safe-area-inset-bottom,0px)] bg-[#0D0D10]/95 backdrop-blur-md border-t border-white/[0.08] grid grid-cols-5 items-center"
         aria-label="Mobile navigation"
       >
         <button

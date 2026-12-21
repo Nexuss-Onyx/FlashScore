@@ -34,6 +34,7 @@ import type {
 import { CommentaryFeed } from './CommentaryFeed';
 import { FormAndH2H } from './FormAndH2H';
 import { BallGlyph, TeamBadge } from './Icons';
+import { LoadingSpinner } from './LoadingSpinner';
 import { MatchLiveTab } from './MatchLiveTab';
 import { MatchStatsPanel } from './MatchStatsPanel';
 import { PreMatchPreview } from './PreMatchPreview';
@@ -50,12 +51,7 @@ const TacticalPitch = lazy(() =>
 );
 
 function TabFallback() {
-  return (
-    <div className="space-y-3 py-2" aria-label="Loading section">
-      <div className="h-32 rounded-xl skeleton-shimmer" />
-      <div className="h-24 rounded-xl skeleton-shimmer" />
-    </div>
-  );
+  return <LoadingSpinner label="Loading section..." centered />;
 }
 
 export type { MatchTab };
@@ -138,14 +134,8 @@ export function MatchCenter({
 }: MatchCenterProps) {
   if (loading && !detail) {
     return (
-      <div className="p-6 space-y-6 animate-pulse" aria-label="Loading match center">
-        <div className="h-44 rounded-xl bg-white/[0.04]" />
-        <div className="h-10 rounded-lg bg-white/[0.04]" />
-        <div className="space-y-3">
-          {Array.from({ length: 6 }).map((_, i) => (
-            <div key={i} className="h-12 rounded-lg bg-white/[0.03]" />
-          ))}
-        </div>
+      <div className="h-full flex items-center justify-center p-6">
+        <LoadingSpinner label="Loading match center..." centered />
       </div>
     );
   }

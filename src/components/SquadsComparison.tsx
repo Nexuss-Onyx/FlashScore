@@ -2,6 +2,7 @@ import { Users } from 'lucide-react';
 import { normalizePlayerLookupKey } from '../lib/football';
 import type { SquadPlayer, TeamProfilePayload, TeamRef } from '../lib/types';
 import { PlayerAvatar, TeamBadge } from './Icons';
+import { LoadingSpinner } from './LoadingSpinner';
 
 interface SquadsComparisonProps {
   home: TeamRef;
@@ -155,17 +156,7 @@ export function SquadsComparison({
   onSelectPlayer,
 }: SquadsComparisonProps) {
   if (loading && !homeProfile && !awayProfile) {
-    return (
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-6 py-2 animate-pulse" aria-label="Loading squads">
-        {Array.from({ length: 2 }).map((_, c) => (
-          <div key={c} className="space-y-2.5">
-            {Array.from({ length: 8 }).map((_, i) => (
-              <div key={i} className="h-8 rounded-md bg-white/[0.04]" />
-            ))}
-          </div>
-        ))}
-      </div>
-    );
+    return <LoadingSpinner label="Loading squads..." centered />;
   }
 
   return (

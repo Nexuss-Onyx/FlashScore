@@ -3,6 +3,7 @@ import { Calendar, ChevronLeft, ChevronRight, Search, Star } from 'lucide-react'
 import { buildDateStrip, formatDateKey, formatKickoffTime, LEAGUES, parseDateKey } from '../lib/football';
 import type { LeagueSlug, MatchListItem } from '../lib/types';
 import { CardGlyph, TeamBadge } from './Icons';
+import { LoadingSpinner } from './LoadingSpinner';
 
 export type StatusFilter = 'all' | 'in' | 'pre' | 'post';
 
@@ -185,11 +186,7 @@ export function MatchListPanel({
       {/* Match Rows Scroll Area */}
       <div className="flex-1 overflow-y-auto min-h-0 px-2 py-2 space-y-4">
         {loading && matches.length === 0 ? (
-          <div className="space-y-2 px-1 py-2" aria-label="Loading matches">
-            {Array.from({ length: 8 }).map((_, i) => (
-              <div key={i} className="h-16 rounded-lg bg-white/[0.035] animate-pulse" />
-            ))}
-          </div>
+          <LoadingSpinner label="Loading fixtures..." centered />
         ) : error && matches.length === 0 ? (
           <div className="py-12 px-4 text-center space-y-3">
             <Calendar className="w-6 h-6 text-zinc-600 mx-auto" />

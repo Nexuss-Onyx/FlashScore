@@ -16,6 +16,30 @@ export interface DesktopServerStatus {
 
 const PERF_MODE_KEY = 'flashscore_perf_mode_v1';
 
+let androidMediaOriginCache = '';
+
+export function setAndroidMediaOrigin(origin: string): void {
+  const clean = origin.trim().replace(/\/+$/, '');
+  if (clean) {
+    androidMediaOriginCache = clean;
+  }
+}
+
+export function getAndroidMediaOrigin(): string {
+  if (androidMediaOriginCache) return androidMediaOriginCache;
+  if (typeof window !== 'undefined' && window.__FLASHSCORE_NATIVE_BRIDGE__?.base) {
+    return window.__FLASHSCORE_NATIVE_BRIDGE__.base.trim().replace(/\/+$/, '');
+  }
+  return '';
+}
+
+export function qualifyMediaUrl(url: string, explicitOrigin?: string): string {
+  if (!url || !url.startsWith('/api/')) return url;
+  const base = (explicitOrigin ?? getAndroidMediaOrigin()).trim().replace(/\/+$/, '');
+  if (!base) return url;
+  return `${base}${url}`;
+}
+
 export function isAndroidApp(): boolean {
   if (typeof window === 'undefined') return false;
   if (window.__FLASHSCORE_NATIVE_BRIDGE__?.token) return true;

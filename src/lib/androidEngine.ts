@@ -63,6 +63,12 @@ import {
 } from './cricify/matching.ts';
 import { parseStreamPipeHeaders, resolveDrmConfig } from './cricify/parser.ts';
 import { buildCricifyProxyUrl, decodeHeaderBlob } from './cricify/resolver.ts';
+import {
+  isAndroidApp,
+  isTauriRuntime,
+  qualifyMediaUrl,
+  setAndroidMediaOrigin,
+} from './desktop.ts';
 import type {
   LeagueSlug,
   LiveStreamsResponse,
@@ -88,6 +94,14 @@ export interface NativeBridgeConfig {
   base: string;
 }
 
+export interface AndroidEngineStatusPayload {
+  ready: boolean;
+  url: string;
+  port: number;
+  bridgeToken: string;
+  lastError?: string | null;
+}
+
 declare global {
   interface Window {
     __FLASHSCORE_NATIVE_BRIDGE__?: NativeBridgeConfig;
@@ -109,7 +123,6 @@ const WIKIDATA_API_BASE = 'https://www.wikidata.org/w/api.php';
 const WIKIDATA_ENTITY_BASE = 'https://www.wikidata.org/wiki/Special:EntityData';
 
 const PASSTHROUGH_API_PREFIXES = [
-  '/api/health',
   '/api/hls',
   '/api/cricify/hls',
   '/api/stream/match/',
@@ -120,6 +133,29 @@ export function shouldInterceptApiPath(pathname: string): boolean {
   return !PASSTHROUGH_API_PREFIXES.some(
     (prefix) => pathname === prefix || pathname.startsWith(prefix)
   );
+}
+
+export function decodeBase64ToBytes(b64: string): Uint8Array {
+  if (!b64) return new Uint8Array(0);
+  const bin = atob(b64);
+  const len = bin.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export function qualifyMatchVideosForAndroid(
+  videos: MatchVideoClip[],
+  base: string
+): MatchVideoClip[] {
+  if (!base || !Array.isArray(videos)) return videos;
+  return videos.map((v) => ({
+    ...v,
+    hlsUrl: v.hlsUrl ? qualifyMediaUrl(v.hlsUrl, base) : v.hlsUrl,
+    mp4Url: v.mp4Url ? qualifyMediaUrl(v.mp4Url, base) : v.mp4Url,
+  }));
 }
 
 export function matchRouteParams(
@@ -171,12 +207,94 @@ interface CacheEntry<T> {
 }
 
 let installed = false;
+let resolvedBridgeCfg: NativeBridgeConfig | null = null;
+let bridgeReadyPromise: Promise<NativeBridgeConfig> | null = null;
+let customInvokeFn: (<T>(cmd: string, args?: Record<string, unknown>) => Promise<T>) | null = null;
 
-export function installAndroidApiBridge(): boolean {
+async function invokeTauri<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (customInvokeFn) return customInvokeFn<T>(cmd, args);
+  const mod = await import('@tauri-apps/api/core');
+  return mod.invoke<T>(cmd, args);
+}
+
+export async function ensureAndroidEngineReady(timeoutMs = 10_000): Promise<NativeBridgeConfig> {
+  if (resolvedBridgeCfg?.token) return resolvedBridgeCfg;
+
+  if (typeof window !== 'undefined' && window.__FLASHSCORE_NATIVE_BRIDGE__?.token) {
+    const cfg = window.__FLASHSCORE_NATIVE_BRIDGE__;
+    resolvedBridgeCfg = cfg;
+    if (cfg.base) setAndroidMediaOrigin(cfg.base);
+    return cfg;
+  }
+
+  if (bridgeReadyPromise) return bridgeReadyPromise;
+
+  bridgeReadyPromise = (async () => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (typeof window !== 'undefined' && window.__FLASHSCORE_NATIVE_BRIDGE__?.token) {
+        const cfg = window.__FLASHSCORE_NATIVE_BRIDGE__;
+        resolvedBridgeCfg = cfg;
+        if (cfg.base) setAndroidMediaOrigin(cfg.base);
+        return cfg;
+      }
+
+      if (isTauriRuntime() || customInvokeFn) {
+        try {
+          const st = await invokeTauri<AndroidEngineStatusPayload>('get_android_engine_status');
+          if (st?.ready && st.bridgeToken) {
+            const cfg: NativeBridgeConfig = {
+              token: st.bridgeToken,
+              base: st.url || '',
+            };
+            resolvedBridgeCfg = cfg;
+            if (cfg.base) setAndroidMediaOrigin(cfg.base);
+            return cfg;
+          }
+          if (st?.lastError) {
+            throw new Error(st.lastError);
+          }
+        } catch (err) {
+          if (Date.now() >= deadline) throw err;
+        }
+      }
+
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    throw new Error('Android native engine timed out during startup.');
+  })().finally(() => {
+    bridgeReadyPromise = null;
+  });
+
+  return bridgeReadyPromise;
+}
+
+export function resetAndroidBridgeForTests(): void {
+  installed = false;
+  resolvedBridgeCfg = null;
+  bridgeReadyPromise = null;
+  customInvokeFn = null;
+}
+
+export interface InstallAndroidBridgeOptions {
+  force?: boolean;
+  tauriInvoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+}
+
+export function installAndroidApiBridge(options?: InstallAndroidBridgeOptions): boolean {
   if (installed || typeof window === 'undefined') return false;
-  const bridge = window.__FLASHSCORE_NATIVE_BRIDGE__;
-  if (!bridge || !bridge.token) return false;
-  const bridgeCfg = bridge;
+  if (options?.tauriInvoke) {
+    customInvokeFn = options.tauriInvoke;
+  }
+  const hasInjected = Boolean(window.__FLASHSCORE_NATIVE_BRIDGE__?.token);
+  const enabled = Boolean(options?.force || hasInjected || isAndroidApp());
+  if (!enabled) return false;
+  if (window.__FLASHSCORE_NATIVE_BRIDGE__?.token) {
+    resolvedBridgeCfg = window.__FLASHSCORE_NATIVE_BRIDGE__;
+    if (resolvedBridgeCfg.base) {
+      setAndroidMediaOrigin(resolvedBridgeCfg.base);
+    }
+  }
   installed = true;
 
   const rawFetch = window.fetch.bind(window);
@@ -191,7 +309,8 @@ export function installAndroidApiBridge(): boolean {
   const PHOTO_TTL_MS = 24 * 60 * 60_000;
   const PHOTO_MISS_TTL_MS = 10 * 60_000;
 
-  // Routes external fetches through Rust /__native/fetch (rustls TLS, zero CORS, real DNS SSRF guard)
+  // Routes external fetches through Rust Tauri IPC (`native_http_fetch`, rustls TLS, real DNS SSRF guard)
+  // with transparent fallback to Axum HTTP `/__native/fetch` when loaded directly from loopback HTML.
   const nativeFetch: typeof fetch = async (input, init) => {
     const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     const method = (init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
@@ -209,19 +328,67 @@ export function installAndroidApiBridge(): boolean {
       bodyStr = init.body.toString();
     }
 
-    return rawFetch(`${bridgeCfg.base}/__native/fetch`, {
+    const signal = init?.signal;
+    if (signal?.aborted) {
+      throw new DOMException('The operation was aborted.', 'AbortError');
+    }
+
+    const cfg = await ensureAndroidEngineReady();
+
+    if (isTauriRuntime() || customInvokeFn) {
+      interface IpcFetchResp {
+        status: number;
+        contentType: string;
+        bodyBase64: string;
+      }
+
+      const ipcCall = invokeTauri<IpcFetchResp>('native_http_fetch', {
+        url: urlStr,
+        method,
+        headers: headersObj,
+        body: bodyStr ?? null,
+        timeoutMs: 9000,
+      });
+
+      const resp = await (signal
+        ? new Promise<IpcFetchResp>((resolve, reject) => {
+            const onAbort = () => reject(new DOMException('The operation was aborted.', 'AbortError'));
+            signal.addEventListener('abort', onAbort, { once: true });
+            ipcCall.then(
+              (val) => {
+                signal.removeEventListener('abort', onAbort);
+                resolve(val);
+              },
+              (err) => {
+                signal.removeEventListener('abort', onAbort);
+                reject(err);
+              }
+            );
+          })
+        : ipcCall);
+
+      const bytes = decodeBase64ToBytes(resp.bodyBase64);
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      return new Response(copy.buffer, {
+        status: resp.status,
+        headers: resp.contentType ? { 'Content-Type': resp.contentType } : undefined,
+      });
+    }
+
+    return rawFetch(`${cfg.base}/__native/fetch`, {
       method: 'POST',
-      signal: init?.signal,
+      signal,
       headers: {
         'Content-Type': 'application/json',
-        'X-FlashScore-Bridge': bridgeCfg.token,
+        'X-FlashScore-Bridge': cfg.token,
       },
       body: JSON.stringify({
         url: urlStr,
         method,
         headers: headersObj,
         body: bodyStr,
-        timeoutMs: 8000,
+        timeoutMs: 9000,
       }),
     });
   };
@@ -656,13 +823,33 @@ export function installAndroidApiBridge(): boolean {
     const q = url.searchParams;
     const forceFresh = q.get('fresh') === '1';
 
+    if (pathname === '/api/health') {
+      try {
+        const cfg = await ensureAndroidEngineReady(4_000);
+        return jsonResponse({
+          ok: true,
+          android: true,
+          desktop: false,
+          engine: 'tauri-ipc-axum',
+          mediaBase: cfg.base,
+        });
+      } catch {
+        return jsonResponse({ ok: false, android: true }, 503);
+      }
+    }
+
     if (pathname === '/api/admin/cache/clear' && method === 'POST') {
       cache.clear();
       lastGoodLeagueScores.clear();
       bbcUrnCache.clear();
       photoCache.clear();
       breaker.reset();
-      return rawFetch(`${bridgeCfg.base}/api/admin/cache/clear`, { method: 'POST' });
+      if (isTauriRuntime() || customInvokeFn) {
+        await invokeTauri('clear_android_cache').catch(() => {});
+        return jsonResponse({ ok: true });
+      }
+      const cfg = await ensureAndroidEngineReady();
+      return rawFetch(`${cfg.base}/api/admin/cache/clear`, { method: 'POST' });
     }
 
     if (pathname === '/api/leagues') {
@@ -670,10 +857,11 @@ export function installAndroidApiBridge(): boolean {
     }
 
     if (pathname === '/api/streams/live') {
+      const cfg = await ensureAndroidEngineReady().catch(() => ({ token: '', base: '' }));
       const payload: LiveStreamsResponse = {
         channels: LIVE_FOOTBALL_CHANNELS.map((ch) => ({
           ...ch,
-          streamUrl: buildHlsProxyUrl(ch.streamUrl),
+          streamUrl: qualifyMediaUrl(buildHlsProxyUrl(ch.streamUrl), cfg.base),
         })),
         updatedAt: new Date().toISOString(),
       };
@@ -834,14 +1022,18 @@ export function installAndroidApiBridge(): boolean {
         })();
 
         const [espnC, plC, dmC] = await Promise.allSettled([espnClipsPromise, plClipsPromise, dmClipsPromise]);
-        const videos = mergeAndSortMatchVideos(
-          [
-            ...(detail.videos || []),
-            ...(espnC.status === 'fulfilled' ? espnC.value : []),
-            ...(plC.status === 'fulfilled' ? plC.value : []),
-            ...(dmC.status === 'fulfilled' ? dmC.value : []),
-          ],
-          detail.state
+        const cfg = await ensureAndroidEngineReady().catch(() => ({ token: '', base: '' }));
+        const videos = qualifyMatchVideosForAndroid(
+          mergeAndSortMatchVideos(
+            [
+              ...(detail.videos || []),
+              ...(espnC.status === 'fulfilled' ? espnC.value : []),
+              ...(plC.status === 'fulfilled' ? plC.value : []),
+              ...(dmC.status === 'fulfilled' ? dmC.value : []),
+            ],
+            detail.state
+          ),
+          cfg.base
         );
         const goalHighlights = extractGoalHighlighterMoments(detail, videos);
         const payload: MatchVideosResponse = {
@@ -1168,6 +1360,7 @@ export function installAndroidApiBridge(): boolean {
       const slug = chParams.slug.trim();
       if (!isValidCricifySlug(slug)) return jsonResponse({ error: 'Invalid slug.' }, 400);
       try {
+        const cfg = await ensureAndroidEngineReady().catch(() => ({ token: '', base: '' }));
         const detail = await cricifyClient.getChannelDetail(slug, forceFresh);
         const streamHints = detail.streamUrls.map((s) => {
           const { url: cleanUrl, headers } = parseStreamPipeHeaders(s.link, s.headers);
@@ -1176,7 +1369,10 @@ export function installAndroidApiBridge(): boolean {
             title: s.title,
             cleanUrl,
             drm,
-            proxyUrl: buildCricifyProxyUrl({ url: cleanUrl, headers, tokenApi: s.type === 4 && s.api ? s.api : undefined }),
+            proxyUrl: qualifyMediaUrl(
+              buildCricifyProxyUrl({ url: cleanUrl, headers, tokenApi: s.type === 4 && s.api ? s.api : undefined }),
+              cfg.base
+            ),
           };
         });
         return jsonResponse({ ...detail, streamHints, updatedAt: new Date().toISOString() });
@@ -1257,6 +1453,7 @@ export function installAndroidApiBridge(): boolean {
             : typeof body?.h === 'string'
               ? decodeHeaderBlob(body.h)
               : undefined;
+        const cfg = await ensureAndroidEngineReady().catch(() => ({ token: '', base: '' }));
         const resolved = await cricifyClient.resolveStream({
           link: rawLink,
           api: typeof body?.api === 'string' ? body.api.trim() : null,
@@ -1267,7 +1464,10 @@ export function installAndroidApiBridge(): boolean {
           drmLicense: typeof body?.drmLicense === 'string' ? body.drmLicense : null,
           geo: typeof body?.geo === 'string' ? body.geo : null,
         });
-        return jsonResponse(resolved);
+        return jsonResponse({
+          ...resolved,
+          proxyUrl: qualifyMediaUrl(resolved.proxyUrl, cfg.base),
+        });
       } catch {
         return jsonResponse({ error: 'Unable to resolve Cricify stream.' }, 502);
       }

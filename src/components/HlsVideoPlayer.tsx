@@ -12,9 +12,16 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { isDesktopTauri, openStreamInExternalPlayer } from '../lib/desktop';
+import { ensureAndroidEngineReady } from '../lib/androidEngine';
+import {
+  isAndroidApp,
+  isDesktopTauri,
+  openStreamInExternalPlayer,
+  qualifyMediaUrl,
+} from '../lib/desktop';
 import { resolveManualQualityLevel } from '../lib/football';
 import type { MatchVideoDrmConfig } from '../lib/types';
+import { LoadingSpinner } from './LoadingSpinner';
 
 const MANUAL_QUALITY_STORAGE_KEY = 'flashscore_manual_stream_quality_v1';
 
@@ -250,21 +257,40 @@ export function HlsVideoPlayer({
       onPlaybackErrorRef.current?.(msg);
     };
 
-    const useDash = isLikelyDashSource(src, mediaKind);
-    const useHls = !useDash && isLikelyHlsSource(src, mediaKind);
+    let fatalRecoveryCount = 0;
 
-    if (useDash) {
-      const clearKeys = extractClearKeyMap(drm);
-      const headerParam = extractCricifyProxyHeaderParam(src);
-
-      if (drm && drm.scheme !== 'clearkey') {
-        reportPlaybackError(
-          `This ${drm.scheme.toUpperCase()} protected stream requires native hardware DRM. Switch to another feed.`
-        );
-        return;
+    void (async () => {
+      let mediaOrigin = '';
+      if (isAndroidApp() && (src.startsWith('/api/') || fallbackMp4?.startsWith('/api/'))) {
+        try {
+          const cfg = await ensureAndroidEngineReady();
+          mediaOrigin = cfg.base;
+        } catch {
+          // Proceed with current src if bridge not ready
+        }
       }
+      if (cancelled) return;
 
-      void (async () => {
+      const resolvedSrc = qualifyMediaUrl(src, mediaOrigin);
+      const resolvedFallbackMp4 = fallbackMp4 ? qualifyMediaUrl(fallbackMp4, mediaOrigin) : undefined;
+      const proxyOrigin = /^https?:\/\//i.test(resolvedSrc)
+        ? new URL(resolvedSrc).origin
+        : mediaOrigin || window.location.origin;
+
+      const useDash = isLikelyDashSource(resolvedSrc, mediaKind);
+      const useHls = !useDash && isLikelyHlsSource(resolvedSrc, mediaKind);
+
+      if (useDash) {
+        const clearKeys = extractClearKeyMap(drm);
+        const headerParam = extractCricifyProxyHeaderParam(resolvedSrc);
+
+        if (drm && drm.scheme !== 'clearkey') {
+          reportPlaybackError(
+            `This ${drm.scheme.toUpperCase()} protected stream requires native hardware DRM. Switch to another feed.`
+          );
+          return;
+        }
+
         try {
           const shakaModule = await import('shaka-player');
           if (cancelled) return;
@@ -286,9 +312,10 @@ export function HlsVideoPlayer({
               request.uris = request.uris.map((uri) => {
                 if (
                   /^https?:\/\//i.test(uri) &&
+                  !uri.startsWith(`${proxyOrigin}/api/`) &&
                   !uri.startsWith(`${window.location.origin}/api/`)
                 ) {
-                  return `${window.location.origin}/api/cricify/hls?url=${encodeURIComponent(uri)}${
+                  return `${proxyOrigin}/api/cricify/hls?url=${encodeURIComponent(uri)}${
                     headerParam ? `&h=${encodeURIComponent(headerParam)}` : ''
                   }`;
                 }
@@ -341,7 +368,7 @@ export function HlsVideoPlayer({
             await player.destroy();
             return;
           }
-          await player.load(src);
+          await player.load(resolvedSrc);
           if (cancelled) return;
 
           const tracks: Array<{ id: number; height?: number | null; width?: number | null; bandwidth?: number | null }> =
@@ -365,39 +392,28 @@ export function HlsVideoPlayer({
         } catch {
           reportPlaybackError('Unable to initialize DASH stream. Try another server.');
         }
-      })();
-
-      return () => {
-        cancelled = true;
-        if (shakaRef.current) {
-          void shakaRef.current.destroy().catch(() => {});
-          shakaRef.current = null;
-        }
-      };
-    }
-
-    const buildQualityOptions = (hls: HlsType): QualityOption[] => {
-      const seenHeights = new Set<number>();
-      const opts: QualityOption[] = [];
-      for (let i = hls.levels.length - 1; i >= 0; i--) {
-        const lvl = hls.levels[i];
-        const h = lvl.height || Math.round((lvl.width || 0) * 0.5625);
-        if (!h || seenHeights.has(h)) continue;
-        seenHeights.add(h);
-        opts.push({
-          index: i,
-          height: h,
-          bitrateKbps: Math.round((lvl.bitrate || 0) / 1000),
-          label: `${h}p`,
-        });
+        return;
       }
-      return opts.sort((a, b) => b.height - a.height);
-    };
 
-    let fatalRecoveryCount = 0;
+      const buildQualityOptions = (hls: HlsType): QualityOption[] => {
+        const seenHeights = new Set<number>();
+        const opts: QualityOption[] = [];
+        for (let i = hls.levels.length - 1; i >= 0; i--) {
+          const lvl = hls.levels[i];
+          const h = lvl.height || Math.round((lvl.width || 0) * 0.5625);
+          if (!h || seenHeights.has(h)) continue;
+          seenHeights.add(h);
+          opts.push({
+            index: i,
+            height: h,
+            bitrateKbps: Math.round((lvl.bitrate || 0) / 1000),
+            label: `${h}p`,
+          });
+        }
+        return opts.sort((a, b) => b.height - a.height);
+      };
 
-    if (useHls) {
-      void (async () => {
+      if (useHls) {
         try {
           const hlsModule = await import('hls.js');
           if (cancelled) return;
@@ -405,10 +421,10 @@ export function HlsVideoPlayer({
 
           if (!Hls.isSupported()) {
             if (video.canPlayType('application/vnd.apple.mpegurl')) {
-              video.src = src;
+              video.src = resolvedSrc;
               void attemptPlay(video);
-            } else if (fallbackMp4) {
-              video.src = fallbackMp4;
+            } else if (resolvedFallbackMp4) {
+              video.src = resolvedFallbackMp4;
               void attemptPlay(video);
             } else {
               reportPlaybackError('Live playback is not supported in this browser.');
@@ -493,36 +509,36 @@ export function HlsVideoPlayer({
                 return;
               }
             }
-            if (fallbackMp4) {
+            if (resolvedFallbackMp4) {
               hls.destroy();
               hlsRef.current = null;
-              video.src = fallbackMp4;
+              video.src = resolvedFallbackMp4;
               void attemptPlay(video);
             } else {
               reportPlaybackError('Stream signal unavailable or blocked. Try retry or switch feed.');
             }
           });
 
-          hls.loadSource(src);
+          hls.loadSource(resolvedSrc);
           hls.attachMedia(video);
         } catch {
-          if (fallbackMp4) {
-            video.src = fallbackMp4;
+          if (resolvedFallbackMp4) {
+            video.src = resolvedFallbackMp4;
             void attemptPlay(video);
           } else {
             reportPlaybackError('Unable to initialize HLS player.');
           }
         }
-      })();
-    } else if (video.canPlayType('application/vnd.apple.mpegurl') || !useHls) {
-      video.src = src;
-      void attemptPlay(video);
-    } else if (fallbackMp4) {
-      video.src = fallbackMp4;
-      void attemptPlay(video);
-    } else {
-      reportPlaybackError('Live playback is not supported in this browser.');
-    }
+      } else if (video.canPlayType('application/vnd.apple.mpegurl') || !useHls) {
+        video.src = resolvedSrc;
+        void attemptPlay(video);
+      } else if (resolvedFallbackMp4) {
+        video.src = resolvedFallbackMp4;
+        void attemptPlay(video);
+      } else {
+        reportPlaybackError('Live playback is not supported in this browser.');
+      }
+    })();
 
     return () => {
       cancelled = true;
@@ -866,7 +882,7 @@ export function HlsVideoPlayer({
 
         {buffering && !errorMsg && (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/25">
-            <div className="w-9 h-9 rounded-full border-2 border-white/25 border-t-white animate-spin" />
+            <LoadingSpinner size="lg" />
           </div>
         )}
 

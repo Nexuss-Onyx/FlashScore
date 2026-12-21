@@ -11,17 +11,22 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 #[cfg(not(target_os = "android"))]
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-#[cfg(not(target_os = "android"))]
+#[cfg(target_os = "android")]
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_os = "android"))]
 use std::thread;
 #[cfg(not(target_os = "android"))]
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "android")]
+use base64::engine::general_purpose::STANDARD;
+#[cfg(target_os = "android")]
+use base64::Engine;
 use serde::Serialize;
-use tauri::{Manager, WebviewUrl};
+use tauri::{Manager, State, WebviewUrl};
 #[cfg(not(target_os = "android"))]
-use tauri::{AppHandle, RunEvent, State};
+use tauri::{AppHandle, RunEvent};
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -385,6 +390,106 @@ fn clear_desktop_cache(sup: State<'_, Arc<ServerSupervisor>>) -> Result<(), Stri
 }
 
 #[cfg(target_os = "android")]
+#[derive(Default)]
+struct AndroidEngineHolder {
+    server: Mutex<Option<android_server::StartedAndroidServer>>,
+    last_error: Mutex<Option<String>>,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AndroidEngineStatus {
+    ready: bool,
+    url: String,
+    port: u16,
+    bridge_token: String,
+    last_error: Option<String>,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NativeFetchIpcResult {
+    status: u16,
+    content_type: String,
+    body_base64: String,
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
+fn get_android_engine_status(holder: State<'_, Arc<AndroidEngineHolder>>) -> AndroidEngineStatus {
+    let server = holder.server.lock().ok().and_then(|g| g.clone());
+    let last_error = holder.last_error.lock().ok().and_then(|g| g.clone());
+    match server {
+        Some(s) => AndroidEngineStatus {
+            ready: true,
+            url: s.url,
+            port: s.port,
+            bridge_token: s.bridge_token,
+            last_error,
+        },
+        None => AndroidEngineStatus {
+            ready: false,
+            url: String::new(),
+            port: 0,
+            bridge_token: String::new(),
+            last_error,
+        },
+    }
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
+async fn native_http_fetch(
+    holder: State<'_, Arc<AndroidEngineHolder>>,
+    url: String,
+    method: Option<String>,
+    headers: Option<HashMap<String, String>>,
+    body: Option<String>,
+    timeout_ms: Option<u64>,
+) -> Result<NativeFetchIpcResult, String> {
+    let server = {
+        let guard = holder
+            .server
+            .lock()
+            .map_err(|_| "Android engine state lock poisoned".to_string())?;
+        guard
+            .clone()
+            .ok_or_else(|| "Android engine is still initializing".to_string())?
+    };
+
+    let hdrs = headers.unwrap_or_default();
+    let (status, content_type, bytes) = android_server::execute_native_fetch(
+        &server.state,
+        &url,
+        method.as_deref(),
+        &hdrs,
+        body,
+        timeout_ms,
+    )
+    .await
+    .map_err(|(code, msg)| format!("HTTP {}: {msg}", code.as_u16()))?;
+
+    Ok(NativeFetchIpcResult {
+        status: status.as_u16(),
+        content_type,
+        body_base64: STANDARD.encode(&bytes),
+    })
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
+fn clear_android_cache(holder: State<'_, Arc<AndroidEngineHolder>>) -> Result<(), String> {
+    if let Ok(guard) = holder.server.lock() {
+        if let Some(server) = guard.as_ref() {
+            server.state.clear_hls_cache();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = WebviewUrl::default();
@@ -397,13 +502,31 @@ pub fn run() {
         last_error: None,
     };
 
+    let holder = Arc::new(AndroidEngineHolder::default());
+    let holder_setup = Arc::clone(&holder);
+
     tauri::Builder::default()
-        .setup(|app| {
-            let started = android_server::start(app.handle().clone())
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-            if let Some(win) = app.get_webview_window("main") {
-                if let Ok(url) = started.url.parse() {
-                    let _ = win.navigate(url);
+        .manage(holder)
+        .invoke_handler(tauri::generate_handler![
+            get_android_engine_status,
+            native_http_fetch,
+            clear_android_cache
+        ])
+        .setup(move |app| {
+            match android_server::start(app.handle().clone()) {
+                Ok(started) => {
+                    if let Ok(mut guard) = holder_setup.server.lock() {
+                        *guard = Some(started);
+                    }
+                    if let Ok(mut err) = holder_setup.last_error.lock() {
+                        *err = None;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[android] failed to start embedded server: {e}");
+                    if let Ok(mut err) = holder_setup.last_error.lock() {
+                        *err = Some(e);
+                    }
                 }
             }
             Ok(())

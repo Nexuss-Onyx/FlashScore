@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Trophy } from 'lucide-react';
 import type { StandingsResponse } from '../lib/types';
 import { TeamBadge } from './Icons';
+import { LoadingSpinner } from './LoadingSpinner';
 
 interface StandingsTableProps {
   standings: StandingsResponse | null;
@@ -27,13 +28,7 @@ export function StandingsTable({
   const [groupIdx, setGroupIdx] = useState(0);
 
   if (loading && !standings) {
-    return (
-      <div className="space-y-2 py-2" aria-label="Loading standings">
-        {Array.from({ length: 10 }).map((_, i) => (
-          <div key={i} className="h-9 rounded-md bg-white/[0.04] animate-pulse" />
-        ))}
-      </div>
-    );
+    return <LoadingSpinner label="Loading standings..." centered />;
   }
 
   if (error && !standings) {

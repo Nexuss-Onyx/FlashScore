@@ -16,6 +16,7 @@ import type {
 } from '../lib/types';
 import { HlsVideoPlayer, type SeekRequest } from './HlsVideoPlayer';
 import { TeamBadge } from './Icons';
+import { LoadingSpinner } from './LoadingSpinner';
 
 interface MatchVideosPanelProps {
   detail: MatchDetailPayload;
@@ -454,11 +455,8 @@ export function MatchVideosPanel({
           </div>
 
           {cricifyLoading ? (
-            <div className="aspect-[16/9] rounded-xl border border-white/[0.08] bg-[#0B0B0E] flex flex-col items-center justify-center gap-2">
-              <div className="w-8 h-8 rounded-full border-2 border-white/25 border-t-white animate-spin" />
-              <span className="font-mono text-xs text-zinc-400">
-                Loading {activeCricifyChannel.title}...
-              </span>
+            <div className="aspect-[16/9] rounded-xl border border-white/[0.08] bg-[#0B0B0E] flex flex-col items-center justify-center">
+              <LoadingSpinner label={`Loading ${activeCricifyChannel.title}...`} />
             </div>
           ) : cricifyError ? (
             <div className="aspect-[16/9] rounded-xl border border-white/[0.08] bg-[#0B0B0E] flex flex-col items-center justify-center gap-3 p-6 text-center">
@@ -629,13 +627,7 @@ export function MatchVideosPanel({
           </div>
         </div>
       ) : !activeCricifyChannel && loading ? (
-        <div className="space-y-3 animate-pulse">
-          <div className="aspect-[16/9] rounded-xl bg-white/[0.04]" />
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            <div className="h-20 rounded-xl bg-white/[0.04]" />
-            <div className="h-20 rounded-xl bg-white/[0.04]" />
-          </div>
-        </div>
+        <LoadingSpinner label="Loading match videos..." centered />
       ) : !activeCricifyChannel ? (
         <div className="rounded-xl border border-white/[0.07] bg-[#111114] p-8 text-center space-y-2">
           <Clapperboard className="w-7 h-7 text-zinc-600 mx-auto" />

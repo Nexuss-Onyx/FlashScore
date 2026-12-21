@@ -8,6 +8,7 @@ import type {
   NewsCategoryTarget,
   NewsResponse,
 } from '../lib/types';
+import { LoadingSpinner } from './LoadingSpinner';
 
 export type NewsNavMode = 'all' | 'category';
 type MediaFilter = 'all' | 'stories' | 'video';
@@ -317,20 +318,7 @@ function ArticleFeedGrid({
   onShowMore: () => void;
 }) {
   if (loading && articles.length === 0) {
-    return (
-      <div className="space-y-6 animate-pulse" aria-label="Loading news">
-        <div className="h-64 rounded-xl bg-white/[0.04]" />
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-          {Array.from({ length: 9 }).map((_, i) => (
-            <div key={i} className="space-y-2.5">
-              <div className="aspect-[16/9] rounded-xl bg-white/[0.04]" />
-              <div className="h-4 w-5/6 rounded bg-white/[0.04]" />
-              <div className="h-3 w-2/3 rounded bg-white/[0.03]" />
-            </div>
-          ))}
-        </div>
-      </div>
-    );
+    return <LoadingSpinner label="Loading news..." centered />;
   }
 
   if (error && articles.length === 0) {
@@ -662,24 +650,7 @@ export function NewsView({
           /* CATEGORY DIRECTORY HUB */
           <div className="space-y-9">
             {categoriesLoading && !categoriesData ? (
-              <div className="space-y-8 animate-pulse" aria-label="Loading categories">
-                <div className="space-y-3">
-                  <div className="h-5 w-28 rounded bg-white/[0.05]" />
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                    {Array.from({ length: 6 }).map((_, i) => (
-                      <div key={i} className="aspect-[16/10] rounded-xl bg-white/[0.04]" />
-                    ))}
-                  </div>
-                </div>
-                <div className="space-y-3">
-                  <div className="h-5 w-32 rounded bg-white/[0.05]" />
-                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
-                    {Array.from({ length: 8 }).map((_, i) => (
-                      <div key={i} className="aspect-[16/11] rounded-xl bg-white/[0.04]" />
-                    ))}
-                  </div>
-                </div>
-              </div>
+              <LoadingSpinner label="Loading categories..." centered />
             ) : categoriesError && !categoriesData ? (
               <div className="py-20 text-center space-y-3">
                 <Newspaper className="w-7 h-7 text-zinc-600 mx-auto" />

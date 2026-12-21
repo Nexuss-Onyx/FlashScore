@@ -18,6 +18,7 @@ import type {
 } from '../lib/cricify/types';
 import { HlsVideoPlayer, type SeekRequest } from './HlsVideoPlayer';
 import { TeamBadge } from './Icons';
+import { LoadingSpinner } from './LoadingSpinner';
 
 interface LiveStreamViewProps {
   channels: LiveChannel[];
@@ -345,9 +346,8 @@ export function LiveStreamView({
           <div className="space-y-2.5">
             {isPlayingCustomStream ? (
               customResolving ? (
-                <div className="aspect-[16/9] rounded-xl border border-white/[0.08] bg-[#0B0B0E] flex flex-col items-center justify-center gap-2.5">
-                  <div className="w-8 h-8 rounded-full border-2 border-white/25 border-t-white animate-spin" />
-                  <span className="font-mono text-xs text-zinc-400">Connecting {customStreamTitle}...</span>
+                <div className="aspect-[16/9] rounded-xl border border-white/[0.08] bg-[#0B0B0E] flex flex-col items-center justify-center">
+                  <LoadingSpinner label={`Connecting ${customStreamTitle}...`} />
                 </div>
               ) : customResolveError ? (
                 <div className="aspect-[16/9] rounded-xl border border-white/[0.08] bg-[#0B0B0E] flex flex-col items-center justify-center gap-3 p-6 text-center">

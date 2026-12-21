@@ -46,16 +46,29 @@ struct CachedManifest {
 }
 
 #[derive(Clone)]
-struct AndroidState {
+pub struct AndroidState {
     app: AppHandle,
     client: reqwest::Client,
-    bridge_token: String,
+    pub bridge_token: String,
+    pub base_url: String,
     started_at: Instant,
     hls_cache: Arc<Mutex<HashMap<String, CachedManifest>>>,
 }
 
+#[derive(Clone)]
 pub struct StartedAndroidServer {
     pub url: String,
+    pub port: u16,
+    pub bridge_token: String,
+    pub state: AndroidState,
+}
+
+impl AndroidState {
+    pub fn clear_hls_cache(&self) {
+        if let Ok(mut map) = self.hls_cache.lock() {
+            map.clear();
+        }
+    }
 }
 
 fn make_token() -> String {
@@ -545,6 +558,43 @@ struct NativeFetchReq {
     timeout_ms: Option<u64>,
 }
 
+pub async fn execute_native_fetch(
+    state: &AndroidState,
+    raw_url: &str,
+    method_str: Option<&str>,
+    raw_headers: &HashMap<String, String>,
+    body: Option<String>,
+    timeout_ms: Option<u64>,
+) -> Result<(StatusCode, String, Vec<u8>), (StatusCode, &'static str)> {
+    let method = method_str
+        .and_then(|m| Method::from_bytes(m.to_ascii_uppercase().as_bytes()).ok())
+        .unwrap_or(Method::GET);
+    let timeout = Duration::from_millis(timeout_ms.unwrap_or(8000).clamp(500, 15_000));
+    let mut headers = sanitize_headers(raw_headers);
+    if !headers.contains_key(header::USER_AGENT) {
+        headers.insert(
+            header::USER_AGENT,
+            HeaderValue::from_static("Mozilla/5.0 (compatible; FlashScore/1.0)"),
+        );
+    }
+
+    let (resp, _) =
+        send_safe_request(&state.client, method, raw_url, headers, body, timeout).await?;
+    let status =
+        StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let ct = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|_| (StatusCode::BAD_GATEWAY, "Failed reading upstream body"))?;
+    Ok((status, ct, bytes.to_vec()))
+}
+
 async fn native_fetch(
     State(st): State<AndroidState>,
     req_headers: HeaderMap,
@@ -557,41 +607,22 @@ async fn native_fetch(
     if tok != st.bridge_token {
         return (StatusCode::FORBIDDEN, "Unauthorized bridge request").into_response();
     }
-    let method = payload
-        .method
-        .as_deref()
-        .and_then(|m| Method::from_bytes(m.to_ascii_uppercase().as_bytes()).ok())
-        .unwrap_or(Method::GET);
-    let timeout = Duration::from_millis(payload.timeout_ms.unwrap_or(8000).clamp(500, 15_000));
-    let mut headers = sanitize_headers(&payload.headers);
-    if !headers.contains_key(header::USER_AGENT) {
-        headers.insert(
-            header::USER_AGENT,
-            HeaderValue::from_static("Mozilla/5.0 (compatible; FlashScore/1.0)"),
-        );
-    }
 
-    match send_safe_request(&st.client, method, &payload.url, headers, payload.body, timeout).await
+    match execute_native_fetch(
+        &st,
+        &payload.url,
+        payload.method.as_deref(),
+        &payload.headers,
+        payload.body,
+        payload.timeout_ms,
+    )
+    .await
     {
-        Ok((resp, _)) => {
-            let status = StatusCode::from_u16(resp.status().as_u16())
-                .unwrap_or(StatusCode::BAD_GATEWAY);
-            let ct = resp
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("application/octet-stream")
-                .to_string();
-            let bytes = match resp.bytes().await {
-                Ok(b) => b,
-                Err(_) => return (StatusCode::BAD_GATEWAY, "Failed reading upstream body").into_response(),
-            };
-            Response::builder()
-                .status(status)
-                .header(header::CONTENT_TYPE, ct)
-                .body(Body::from(bytes))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-        }
+        Ok((status, ct, bytes)) => Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, ct)
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
         Err((code, msg)) => (code, msg).into_response(),
     }
 }
@@ -678,17 +709,18 @@ async fn proxy_hls_common(
         } else {
             String::new()
         };
+        let base = st.base_url.as_str();
         let rewritten = rewrite_manifest(&text, &resolved, &|target| {
             let encoded_url = url::form_urlencoded::byte_serialize(target.as_bytes())
                 .collect::<String>();
             if is_cricify {
                 if encoded_blob.is_empty() {
-                    format!("/api/cricify/hls?url={encoded_url}")
+                    format!("{base}/api/cricify/hls?url={encoded_url}")
                 } else {
-                    format!("/api/cricify/hls?url={encoded_url}&h={encoded_blob}")
+                    format!("{base}/api/cricify/hls?url={encoded_url}&h={encoded_blob}")
                 }
             } else {
-                format!("/api/hls?url={encoded_url}")
+                format!("{base}/api/hls?url={encoded_url}")
             }
         });
         if !is_cricify {
@@ -886,13 +918,16 @@ pub fn start(app: AppHandle) -> Result<StartedAndroidServer, String> {
         .build()
         .map_err(|e| format!("reqwest client init failed: {e}"))?;
 
+    let bridge_token = make_token();
     let state = AndroidState {
         app,
         client,
-        bridge_token: make_token(),
+        bridge_token: bridge_token.clone(),
+        base_url: url.clone(),
         started_at: Instant::now(),
         hls_cache: Arc::new(Mutex::new(HashMap::new())),
     };
+    let server_state = state.clone();
 
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -910,6 +945,18 @@ pub fn start(app: AppHandle) -> Result<StartedAndroidServer, String> {
             let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else {
                 return;
             };
+            async fn add_pna_header(
+                req: axum::extract::Request,
+                next: axum::middleware::Next,
+            ) -> Response {
+                let mut res = next.run(req).await;
+                res.headers_mut().insert(
+                    HeaderName::from_static("access-control-allow-private-network"),
+                    HeaderValue::from_static("true"),
+                );
+                res
+            }
+
             let router = Router::new()
                 .route("/api/health", get(api_health))
                 .route("/api/admin/cache/clear", post(api_clear_cache))
@@ -918,10 +965,16 @@ pub fn start(app: AppHandle) -> Result<StartedAndroidServer, String> {
                 .route("/__native/fetch", post(native_fetch))
                 .fallback(serve_asset)
                 .layer(CorsLayer::permissive())
-                .with_state(state);
+                .layer(axum::middleware::from_fn(add_pna_header))
+                .with_state(server_state);
             let _ = axum::serve(listener, router).await;
         });
     });
 
-    Ok(StartedAndroidServer { url })
+    Ok(StartedAndroidServer {
+        url,
+        port,
+        bridge_token,
+        state,
+    })
 }

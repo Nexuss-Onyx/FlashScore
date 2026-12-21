@@ -3,6 +3,7 @@ import { Award, Calendar, Globe, Shield, TrendingUp, X } from 'lucide-react';
 import { formatShortDateWithYear } from '../lib/football';
 import type { PlayerProfilePayload, PlayerStatMap } from '../lib/types';
 import { CardGlyph, PlayerAvatar, TeamBadge } from './Icons';
+import { LoadingSpinner } from './LoadingSpinner';
 
 export interface PlayerDrawerSeed {
   playerKey: string;
@@ -122,7 +123,7 @@ export function PlayerDrawer({
         className="fixed inset-0 bg-black/70 backdrop-blur-[2px] cursor-default"
       />
 
-      <aside className="relative z-10 w-full max-w-md h-full bg-[#0E0E11] border-l border-white/[0.1] flex flex-col shadow-2xl">
+      <aside className="relative z-10 w-full max-w-md h-full pt-[env(safe-area-inset-top,0px)] pb-[env(safe-area-inset-bottom,0px)] bg-[#0E0E11] border-l border-white/[0.1] flex flex-col shadow-2xl">
         {/* Hero Header */}
         <div className="px-5 py-4 border-b border-white/[0.08] shrink-0 space-y-3">
           <div className="flex items-start justify-between gap-3">
@@ -253,11 +254,7 @@ export function PlayerDrawer({
         {/* Body */}
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-6">
           {loading && !profile ? (
-            <div className="space-y-2.5 animate-pulse">
-              {Array.from({ length: 8 }).map((_, i) => (
-                <div key={i} className="h-11 rounded-lg bg-white/[0.04]" />
-              ))}
-            </div>
+            <LoadingSpinner label="Loading player profile..." centered />
           ) : error && !profile ? (
             <div className="py-16 text-center space-y-3">
               <p className="text-sm text-zinc-400">{error}</p>

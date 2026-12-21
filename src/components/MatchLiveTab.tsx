@@ -14,6 +14,7 @@ import type {
 import type { MatchDetailPayload } from '../lib/types';
 import { HlsVideoPlayer } from './HlsVideoPlayer';
 import { TeamBadge } from './Icons';
+import { LoadingSpinner } from './LoadingSpinner';
 
 interface MatchLiveTabProps {
   detail: MatchDetailPayload;
@@ -209,12 +210,7 @@ export function MatchLiveTab({ detail }: MatchLiveTabProps) {
   };
 
   if (loading && !matchData) {
-    return (
-      <div className="space-y-4 animate-pulse" aria-label="Loading fixture live stream">
-        <div className="aspect-[16/9] rounded-xl bg-white/[0.04]" />
-        <div className="h-14 rounded-xl bg-white/[0.04]" />
-      </div>
-    );
+    return <LoadingSpinner label="Loading live streams..." centered />;
   }
 
   if (error && !matchData) {
@@ -256,11 +252,8 @@ export function MatchLiveTab({ detail }: MatchLiveTabProps) {
       {/* Active Player Stage */}
       <div className="space-y-2.5">
         {resolving ? (
-          <div className="aspect-[16/9] rounded-xl border border-white/[0.08] bg-[#0B0B0E] flex flex-col items-center justify-center gap-2.5">
-            <div className="w-8 h-8 rounded-full border-2 border-white/25 border-t-white animate-spin" />
-            <span className="font-mono text-xs text-zinc-400">
-              Connecting {activeChannelTitle || 'match feed'}...
-            </span>
+          <div className="aspect-[16/9] rounded-xl border border-white/[0.08] bg-[#0B0B0E] flex flex-col items-center justify-center">
+            <LoadingSpinner label={`Connecting ${activeChannelTitle || 'match feed'}...`} />
           </div>
         ) : resolveError ? (
           <div className="aspect-[16/9] rounded-xl border border-white/[0.08] bg-[#0B0B0E] flex flex-col items-center justify-center gap-3 p-6 text-center">
