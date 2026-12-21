@@ -47,7 +47,7 @@ jobs:
           workspaces: './src-tauri -> target'
 
       - name: Install JS dependencies
-        run: npm install --no-audit --no-fund
+        run: npm install --legacy-peer-deps --no-audit --no-fund
 
       - name: Run unit tests & typecheck
         run: npm test && npm run lint
