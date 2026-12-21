@@ -160,7 +160,6 @@ export function MatchCenter({
       <div className="h-full flex flex-col items-center justify-center p-8 text-center space-y-2">
         <Radio className="w-8 h-8 text-zinc-700" />
         <p className="text-sm font-medium text-zinc-300">Select a match</p>
-        <p className="text-xs text-zinc-500">Live commentary, previews, lineups &amp; standings.</p>
       </div>
     );
   }
@@ -308,7 +307,7 @@ export function MatchCenter({
                         }`}
                       >
                         <Tv className="w-2.5 h-2.5" />
-                        <span>Live TV</span>
+                        <span>Live</span>
                       </button>
                     )}
                     {mergedVideoCount > 0 && (

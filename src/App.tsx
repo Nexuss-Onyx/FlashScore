@@ -18,6 +18,16 @@ import {
   LIVE_FOOTBALL_CHANNELS,
   normalizePlayerLookupKey,
 } from './lib/football';
+import {
+  selectCricifyChannelCategories,
+  selectCricifyVodCategories,
+} from './lib/cricify/matching';
+import type {
+  CricifyCategory,
+  CricifyChannelSummary,
+  CricifyEvent,
+  CricifyVodCategorySummary,
+} from './lib/cricify/types';
 import type {
   GoalHighlightMoment,
   LeagueSlug,
@@ -160,6 +170,15 @@ export default function App() {
   const [activeLiveChannelId, setActiveLiveChannelId] = useState<string>(
     LIVE_FOOTBALL_CHANNELS[0]?.id || 'fifa-plus'
   );
+  const [cricifyChannelCategories, setCricifyChannelCategories] = useState<CricifyVodCategorySummary[]>([
+    { id: 'sports', title: 'Sports', slug: 'sports' },
+  ]);
+  const [cricifyVodCategories, setCricifyVodCategories] = useState<CricifyVodCategorySummary[]>([]);
+  const [activeCricifyCat, setActiveCricifyCat] = useState<string>('sports');
+  const [cricifyChannelsByCat, setCricifyChannelsByCat] = useState<Record<string, CricifyChannelSummary[]>>({});
+  const [cricifyEvents, setCricifyEvents] = useState<CricifyEvent[]>([]);
+  const [cricifyDirectoryLoading, setCricifyDirectoryLoading] = useState<boolean>(false);
+  const [cricifyDirectoryError, setCricifyDirectoryError] = useState<string | null>(null);
   const [matchVideosCache, setMatchVideosCache] = useState<
     Record<
       string,
@@ -190,6 +209,12 @@ export default function App() {
   selectedMatchRef.current = selectedMatch;
   const allMatchesRef = useRef<MatchListItem[]>(allMatches);
   allMatchesRef.current = allMatches;
+  const cricifyChannelsByCatRef = useRef(cricifyChannelsByCat);
+  cricifyChannelsByCatRef.current = cricifyChannelsByCat;
+  const cricifyEventsRef = useRef(cricifyEvents);
+  cricifyEventsRef.current = cricifyEvents;
+  const cricifyMetaLoadedRef = useRef<boolean>(false);
+  const cricifyInFlightRef = useRef<boolean>(false);
   const detailCacheRef = useRef<Map<string, MatchDetailPayload>>(new Map());
   const prefetchingRef = useRef<Set<string>>(new Set());
   const scoresInFlightRef = useRef<boolean>(false);
@@ -712,6 +737,97 @@ export default function App() {
     [allMatches]
   );
 
+  const fetchCricifyDirectory = useCallback(
+    async (catSlug: string, forceFresh = false, silent = false) => {
+      if (cricifyInFlightRef.current && !forceFresh) return;
+      const existing = cricifyChannelsByCatRef.current[catSlug];
+      if (!forceFresh && existing && existing.length > 0 && cricifyMetaLoadedRef.current) {
+        return;
+      }
+
+      cricifyInFlightRef.current = true;
+      if (!silent && (!existing || existing.length === 0)) {
+        setCricifyDirectoryLoading(true);
+      }
+      setCricifyDirectoryError(null);
+
+      try {
+        const channelsUrl = `/api/cricify/channels?cat=${encodeURIComponent(catSlug)}${forceFresh ? '&fresh=1' : ''}`;
+        const needMeta = forceFresh || !cricifyMetaLoadedRef.current;
+
+        const [chRes, evRes, catRes] = await Promise.all([
+          fetch(channelsUrl),
+          needMeta ? fetch(`/api/cricify/events${forceFresh ? '?fresh=1' : ''}`) : Promise.resolve(null),
+          needMeta ? fetch(`/api/cricify/categories${forceFresh ? '?fresh=1' : ''}`) : Promise.resolve(null),
+        ]);
+
+        let gotChannels = false;
+        if (chRes.ok) {
+          const chData = (await chRes.json()) as { channels?: CricifyChannelSummary[] };
+          if (Array.isArray(chData.channels)) {
+            gotChannels = chData.channels.length > 0 || gotChannels;
+            setCricifyChannelsByCat((prev) => ({
+              ...prev,
+              [catSlug]: chData.channels || [],
+            }));
+          }
+        }
+
+        if (evRes && evRes.ok) {
+          const evData = (await evRes.json()) as { events?: CricifyEvent[] };
+          if (Array.isArray(evData.events)) {
+            setCricifyEvents(evData.events);
+          }
+        }
+
+        if (catRes && catRes.ok) {
+          const catData = (await catRes.json()) as {
+            categories?: CricifyVodCategorySummary[];
+            rawCategories?: CricifyCategory[];
+          };
+          if (Array.isArray(catData.rawCategories) && catData.rawCategories.length > 0) {
+            const chCats = selectCricifyChannelCategories(catData.rawCategories);
+            if (chCats.length > 0) setCricifyChannelCategories(chCats);
+            const vCats = selectCricifyVodCategories(catData.rawCategories);
+            if (vCats.length > 0) setCricifyVodCategories(vCats);
+          } else if (Array.isArray(catData.categories) && catData.categories.length > 0) {
+            setCricifyVodCategories(catData.categories);
+          }
+          cricifyMetaLoadedRef.current = true;
+        }
+
+        if (!chRes.ok && (!existing || existing.length === 0)) {
+          setCricifyDirectoryError('Unable to load live channels.');
+        } else if (gotChannels || (existing && existing.length > 0)) {
+          setCricifyDirectoryError(null);
+        }
+      } catch {
+        if (!silent && (!existing || existing.length === 0)) {
+          setCricifyDirectoryError('Unable to load live channels.');
+        }
+      } finally {
+        cricifyInFlightRef.current = false;
+        setCricifyDirectoryLoading(false);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (view !== 'live') return;
+    void fetchCricifyDirectory(activeCricifyCat, false, false);
+  }, [view, activeCricifyCat, fetchCricifyDirectory]);
+
+  // Subtle background warm-up so switching to Live renders Cricify cards immediately
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      if (!cricifyMetaLoadedRef.current) {
+        void fetchCricifyDirectory('sports', false, true);
+      }
+    }, 1_400);
+    return () => window.clearTimeout(timer);
+  }, [fetchCricifyDirectory]);
+
   useEffect(() => {
     if (view !== 'live' || liveChannelsLoadedRef.current) return;
     liveChannelsLoadedRef.current = true;
@@ -1223,6 +1339,18 @@ export default function App() {
               channels={liveChannels}
               activeChannelId={activeLiveChannelId}
               onSelectChannel={setActiveLiveChannelId}
+              cricifyChannelCategories={cricifyChannelCategories}
+              activeCricifyCat={activeCricifyCat}
+              onSelectCricifyCat={(slug) => {
+                setActiveCricifyCat(slug);
+                void fetchCricifyDirectory(slug, false, false);
+              }}
+              cricifyChannels={cricifyChannelsByCat[activeCricifyCat] || []}
+              cricifyEvents={cricifyEvents}
+              cricifyVodCategories={cricifyVodCategories}
+              cricifyLoading={cricifyDirectoryLoading}
+              cricifyError={cricifyDirectoryError}
+              onRetryCricify={() => void fetchCricifyDirectory(activeCricifyCat, true, false)}
               liveMatches={liveMatchesList}
               onOpenMatch={(match, initialTab) => {
                 setSelectedMatch(match);
@@ -1264,7 +1392,7 @@ export default function App() {
           <div className="max-w-5xl mx-auto px-4 sm:px-6 py-6 space-y-6">
             <div className="flex items-center justify-between gap-4 flex-wrap">
               <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-white">
-                League Standings
+                Standings
               </h1>
             </div>
 

@@ -38,6 +38,7 @@ const ALLOWED_PROXY_HEADER_NAMES = new Set([
   'accept-language',
   'cookie',
   'range',
+  'x-requested-with',
 ]);
 
 const MAX_DECOY_BUFFER_BYTES = 8 * 1024 * 1024;

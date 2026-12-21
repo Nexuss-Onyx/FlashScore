@@ -210,15 +210,10 @@ export function MatchListPanel({
             )}
             <p className="text-sm font-medium text-zinc-300">
               {activeLeagueFilter === 'saved'
-                ? 'No pinned matches'
+                ? 'No saved matches'
                 : statusFilter === 'in'
-                  ? 'No live matches right now'
-                  : 'No fixtures found'}
-            </p>
-            <p className="text-xs text-zinc-500">
-              {activeLeagueFilter === 'saved'
-                ? 'Tap the star on any fixture to pin it here.'
-                : 'Try another filter or date.'}
+                  ? 'No live matches'
+                  : 'No fixtures'}
             </p>
             {statusFilter !== 'all' && (
               <button
@@ -226,7 +221,7 @@ export function MatchListPanel({
                 onClick={() => onStatusFilterChange('all')}
                 className="text-xs font-medium text-white underline underline-offset-4 hover:text-zinc-300 pt-1"
               >
-                Show all matches
+                Show all
               </button>
             )}
           </div>

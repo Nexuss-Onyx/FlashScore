@@ -347,7 +347,7 @@ export function installAndroidApiBridge(options?: InstallAndroidBridgeOptions): 
         method,
         headers: headersObj,
         body: bodyStr ?? null,
-        timeoutMs: 9000,
+        timeoutMs: 10500,
       });
 
       const resp = await (signal
@@ -388,7 +388,7 @@ export function installAndroidApiBridge(options?: InstallAndroidBridgeOptions): 
         method,
         headers: headersObj,
         body: bodyStr,
-        timeoutMs: 9000,
+        timeoutMs: 10500,
       }),
     });
   };

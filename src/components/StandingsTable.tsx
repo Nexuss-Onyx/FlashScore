@@ -53,7 +53,7 @@ export function StandingsTable({
     return (
       <div className="py-12 text-center space-y-2">
         <Trophy className="w-6 h-6 text-zinc-600 mx-auto" />
-        <p className="text-sm text-zinc-400">Standings unavailable for this competition.</p>
+        <p className="text-sm text-zinc-400">No table data</p>
       </div>
     );
   }

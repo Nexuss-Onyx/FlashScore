@@ -34,6 +34,7 @@ const ALLOWED_FORWARD_HEADERS: &[&str] = &[
     "range",
     "content-type",
     "x-test",
+    "x-requested-with",
     "x-goog-api-key",
     "x-goog-firebase-installations-auth",
     "x-android-package",

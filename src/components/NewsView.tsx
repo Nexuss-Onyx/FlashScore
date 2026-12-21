@@ -577,11 +577,11 @@ export function NewsView({
           <div className="space-y-5">
             <div className="flex items-baseline gap-3">
               <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-white">
-                Latest News
+                News
               </h1>
               {activeCount > 0 && (
                 <span className="font-mono text-xs text-zinc-500 tabular-nums">
-                  {activeCount} stories
+                  {activeCount}
                 </span>
               )}
             </div>
@@ -673,12 +673,9 @@ export function NewsView({
                 {/* Top 6 Clubs */}
                 {filteredTop6.length > 0 && (
                   <section className="space-y-3.5" aria-label="Top 6 clubs">
-                    <div className="flex items-baseline justify-between gap-2">
-                      <h2 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-white">
-                        Top 6 Clubs
-                      </h2>
-                      <span className="font-mono text-[11px] text-zinc-500">Latest headlines</span>
-                    </div>
+                    <h2 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-white">
+                      Clubs
+                    </h2>
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                       {filteredTop6.map((club) => (
                         <CategoryPhotoTile
@@ -697,10 +694,10 @@ export function NewsView({
                   <section className="space-y-3.5" aria-label="Competitions">
                     <div className="flex items-baseline justify-between gap-2">
                       <h2 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-white">
-                        Competitions
+                        Leagues
                       </h2>
                       <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
-                        {filteredCompetitions.length} leagues
+                        {filteredCompetitions.length}
                       </span>
                     </div>
                     <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
@@ -720,11 +717,10 @@ export function NewsView({
                 {/* Other Clubs & Sources */}
                 {filteredMore.length > 0 && (
                   <section className="space-y-2.5" aria-label="More clubs and sources">
-                    <div className="flex items-baseline justify-between gap-2 pb-1 border-b border-white/[0.08]">
+                    <div className="pb-1 border-b border-white/[0.08]">
                       <h2 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-white">
                         More
                       </h2>
-                      <span className="font-mono text-[11px] text-zinc-500">Global clubs & press</span>
                     </div>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-x-8">
                       {filteredMore.map((item) => (

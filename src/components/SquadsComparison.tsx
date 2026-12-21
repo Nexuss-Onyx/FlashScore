@@ -161,9 +161,9 @@ export function SquadsComparison({
 
   return (
     <div className="space-y-5">
-      <div className="flex items-center gap-2 text-xs text-zinc-400 px-3 py-2.5 rounded-lg bg-[#111114] border border-white/[0.07]">
+      <div className="flex items-center gap-2 text-xs text-zinc-400">
         <Users className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-        <span>Active season squads — confirmed Starting XI &amp; formations post ~60 min before kickoff.</span>
+        <span>Season squads</span>
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">

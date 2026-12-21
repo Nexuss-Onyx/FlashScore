@@ -179,7 +179,6 @@ export function HlsVideoPlayer({
   const [selectedLevel, setSelectedLevel] = useState<number>(-1); // -1 = Auto ABR
   const [activeAutoHeight, setActiveAutoHeight] = useState<number>(0);
   const [latencySec, setLatencySec] = useState<number | null>(null);
-  const [bufferAheadSec, setBufferAheadSec] = useState<number>(0);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
 
@@ -236,7 +235,6 @@ export function HlsVideoPlayer({
     setSelectedLevel(-1);
     setActiveAutoHeight(0);
     setLatencySec(null);
-    setBufferAheadSec(0);
     setQualityMenuOpen(false);
     setCurrentTime(0);
     setDuration(0);
@@ -285,9 +283,7 @@ export function HlsVideoPlayer({
         const headerParam = extractCricifyProxyHeaderParam(resolvedSrc);
 
         if (drm && drm.scheme !== 'clearkey') {
-          reportPlaybackError(
-            `This ${drm.scheme.toUpperCase()} protected stream requires native hardware DRM. Switch to another feed.`
-          );
+          reportPlaybackError('Protected stream — try next feed.');
           return;
         }
 
@@ -298,7 +294,7 @@ export function HlsVideoPlayer({
           shaka.polyfill.installAll();
 
           if (!shaka.Player.isBrowserSupported()) {
-            reportPlaybackError('MPEG-DASH playback is not supported in this browser.');
+            reportPlaybackError('Stream format unsupported.');
             return;
           }
 
@@ -345,14 +341,8 @@ export function HlsVideoPlayer({
             },
           });
 
-          player.addEventListener('error', (ev: unknown) => {
-            const detailErr = (ev as { detail?: { code?: number; message?: string } })?.detail;
-            const code = detailErr?.code;
-            const msg =
-              code === 1001 || code === 1002
-                ? 'Upstream stream blocked or unavailable from this region. Try another server.'
-                : 'DASH stream interrupted. Tap retry or switch server.';
-            reportPlaybackError(msg);
+          player.addEventListener('error', () => {
+            reportPlaybackError('Stream unavailable. Try retry or next feed.');
           });
 
           player.addEventListener('adaptation', () => {
@@ -390,7 +380,7 @@ export function HlsVideoPlayer({
           setBuffering(false);
           void attemptPlay(video);
         } catch {
-          reportPlaybackError('Unable to initialize DASH stream. Try another server.');
+          reportPlaybackError('Stream unavailable. Try another feed.');
         }
         return;
       }
@@ -515,7 +505,7 @@ export function HlsVideoPlayer({
               video.src = resolvedFallbackMp4;
               void attemptPlay(video);
             } else {
-              reportPlaybackError('Stream signal unavailable or blocked. Try retry or switch feed.');
+              reportPlaybackError('Stream unavailable. Retry or switch feed.');
             }
           });
 
@@ -559,16 +549,6 @@ export function HlsVideoPlayer({
       const hls = hlsRef.current;
       const video = videoRef.current;
       if (!video) return;
-
-      let ahead = 0;
-      const t = video.currentTime;
-      for (let i = 0; i < video.buffered.length; i++) {
-        if (t >= video.buffered.start(i) - 0.5 && t <= video.buffered.end(i)) {
-          ahead = Math.max(0, Math.round(video.buffered.end(i) - t));
-          break;
-        }
-      }
-      setBufferAheadSec(ahead);
 
       if (isLive && hls) {
         const syncPos = hls.liveSyncPosition;
@@ -781,16 +761,6 @@ export function HlsVideoPlayer({
               <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold text-white shrink-0">
                 <span className="w-1.5 h-1.5 rounded-full bg-white animate-live-dot" aria-hidden="true" />
                 <span>LIVE</span>
-                {latencySec !== null && (
-                  <span className="text-zinc-400 font-normal tabular-nums">
-                    · -{latencySec}s
-                  </span>
-                )}
-                {bufferAheadSec > 0 && (
-                  <span className="hidden sm:inline text-zinc-500 font-normal tabular-nums">
-                    · {bufferAheadSec}s buf
-                  </span>
-                )}
               </span>
             )}
             <span className="text-xs sm:text-sm font-semibold text-[#F5F5F7] min-w-0 truncate">
@@ -870,9 +840,6 @@ export function HlsVideoPlayer({
               <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold text-white">
                 <span className="w-1.5 h-1.5 rounded-full bg-white animate-live-dot" aria-hidden="true" />
                 <span>LIVE</span>
-                {latencySec !== null && (
-                  <span className="text-zinc-300 font-normal tabular-nums">· {latencySec}s</span>
-                )}
               </span>
             )}
             <span className="text-xs font-semibold text-white">{title}</span>
@@ -969,11 +936,11 @@ export function HlsVideoPlayer({
                 <button
                   type="button"
                   onClick={handleJumpLive}
-                  title="Sync to live edge"
+                  title="Jump to live"
                   className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[11px] font-mono text-zinc-200 hover:bg-white/15 transition-colors whitespace-nowrap min-h-[34px]"
                 >
                   <span className="w-1.5 h-1.5 rounded-full bg-white" aria-hidden="true" />
-                  <span>{latencySec !== null && latencySec > 36 ? 'Sync -30s' : 'Live'}</span>
+                  <span>Live</span>
                 </button>
               )}
             </div>

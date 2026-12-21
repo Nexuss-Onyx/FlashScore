@@ -46,11 +46,8 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
         <div className="max-w-sm w-full rounded-xl border border-white/[0.1] bg-[#111114] p-6 text-center space-y-3">
           <AlertTriangle className="w-7 h-7 text-zinc-300 mx-auto" />
           <h2 className="font-display text-lg font-bold tracking-tight text-white">
-            {isApp ? 'FlashScore recovered from an error' : `${this.props.label || 'Panel'} paused`}
+            {isApp ? 'Something went wrong' : `${this.props.label || 'View'} unavailable`}
           </h2>
-          <p className="text-xs text-zinc-400 break-words">
-            {this.state.message || 'Tap retry to restore this view without losing your session.'}
-          </p>
           <div className="flex items-center justify-center gap-2 pt-1">
             <button
               type="button"
@@ -66,7 +63,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
                 onClick={() => window.location.reload()}
                 className="px-4 py-2 rounded-lg bg-white/[0.08] text-zinc-200 text-xs font-medium hover:bg-white/[0.14] transition-colors"
               >
-                Reload window
+                Reload
               </button>
             )}
           </div>

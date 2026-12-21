@@ -4,7 +4,11 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Radio, RefreshCw, Tv } from 'lucide-react';
+import { Play, Radio, RefreshCw, Tv } from 'lucide-react';
+import {
+  getCricifyChannelMonogram,
+  sortCricifyStreamCandidates,
+} from '../lib/cricify/matching';
 import type {
   CricifyChannelDetail,
   CricifyMatchIntegrationResponse,
@@ -18,17 +22,6 @@ import { LoadingSpinner } from './LoadingSpinner';
 
 interface MatchLiveTabProps {
   detail: MatchDetailPayload;
-}
-
-function scoreStreamCandidate(item: CricifyStreamItem): number {
-  const link = (item.link || '').toLowerCase();
-  const title = (item.title || '').toLowerCase();
-  let score = 0;
-  if (link.includes('.m3u8')) score += 40;
-  else if (link.includes('.mpd')) score += 25;
-  if (item.drmType && /widevine|playready/i.test(item.drmType)) score -= 50;
-  if (/xtra|hd1|hd2|alt/i.test(title)) score += 10;
-  return score;
 }
 
 export function MatchLiveTab({ detail }: MatchLiveTabProps) {
@@ -79,7 +72,7 @@ export function MatchLiveTab({ detail }: MatchLiveTabProps) {
       } catch {
         if (resolveSeqRef.current !== seq) return;
         setResolvedStream(null);
-        setResolveError('Could not prepare this match feed. Try another server.');
+        setResolveError('Stream unavailable');
       } finally {
         if (resolveSeqRef.current === seq) {
           setResolving(false);
@@ -113,7 +106,7 @@ export function MatchLiveTab({ detail }: MatchLiveTabProps) {
             setStreamList([]);
             setResolvedStream(null);
             setResolving(false);
-            setResolveError(`Feeds for "${title}" could not be loaded.`);
+            setResolveError('Feed unavailable');
             return;
           }
         }
@@ -123,23 +116,14 @@ export function MatchLiveTab({ detail }: MatchLiveTabProps) {
         setStreamList([]);
         setResolvedStream(null);
         setResolving(false);
-        setResolveError(`No active streams listed for ${title}.`);
+        setResolveError('No feeds active');
         return;
       }
 
-      let bestIdx = 0;
-      let bestScore = Number.NEGATIVE_INFINITY;
-      streams.forEach((s, idx) => {
-        const sc = scoreStreamCandidate(s);
-        if (sc > bestScore) {
-          bestScore = sc;
-          bestIdx = idx;
-        }
-      });
-
-      setStreamList(streams);
-      setActiveStreamIdx(bestIdx);
-      await resolveStreamItem(streams[bestIdx], title, `${subtitle} · ${streams[bestIdx].title}`);
+      const ranked = sortCricifyStreamCandidates(streams);
+      setStreamList(ranked);
+      setActiveStreamIdx(0);
+      await resolveStreamItem(ranked[0], title, subtitle);
     },
     [resolveStreamItem]
   );
@@ -179,7 +163,7 @@ export function MatchLiveTab({ detail }: MatchLiveTabProps) {
           void selectChannelBySlug(ch.slug, ch.title, ch.matchReason);
         }
       } catch {
-        setError('Unable to load Cricify match streams.');
+        setError('Unable to load streams.');
       } finally {
         setLoading(false);
       }
@@ -206,11 +190,11 @@ export function MatchLiveTab({ detail }: MatchLiveTabProps) {
     const item = streamList[idx];
     if (!item) return;
     setActiveStreamIdx(idx);
-    void resolveStreamItem(item, activeChannelTitle, `${item.title}`);
+    void resolveStreamItem(item, activeChannelTitle, item.title);
   };
 
   if (loading && !matchData) {
-    return <LoadingSpinner label="Loading live streams..." centered />;
+    return <LoadingSpinner label="Connecting..." centered />;
   }
 
   if (error && !matchData) {
@@ -221,10 +205,10 @@ export function MatchLiveTab({ detail }: MatchLiveTabProps) {
         <button
           type="button"
           onClick={() => void loadCricifyMatch(true)}
-          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-white text-[#0A0A0C] text-xs font-semibold hover:bg-zinc-200 transition-colors"
+          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-white text-[#0A0A0C] text-xs font-semibold hover:bg-zinc-200 transition-colors min-h-[38px]"
         >
           <RefreshCw className="w-3.5 h-3.5" />
-          <span>Retry Stream</span>
+          <span>Retry</span>
         </button>
       </div>
     );
@@ -237,12 +221,7 @@ export function MatchLiveTab({ detail }: MatchLiveTabProps) {
     return (
       <div className="rounded-xl border border-white/[0.08] bg-[#111114] p-8 text-center space-y-2">
         <Radio className="w-7 h-7 text-zinc-600 mx-auto" />
-        <p className="text-sm font-medium text-zinc-200">
-          No direct live streams matched for {detail.home.shortName} vs {detail.away.shortName}
-        </p>
-        <p className="text-xs text-zinc-500 max-w-md mx-auto">
-          Browse general sports TV channels and 24/7 live feeds under the top-level <span className="text-zinc-300 font-medium">Live</span> tab.
-        </p>
+        <p className="text-sm font-medium text-zinc-200">No live streams</p>
       </div>
     );
   }
@@ -253,18 +232,19 @@ export function MatchLiveTab({ detail }: MatchLiveTabProps) {
       <div className="space-y-2.5">
         {resolving ? (
           <div className="aspect-[16/9] rounded-xl border border-white/[0.08] bg-[#0B0B0E] flex flex-col items-center justify-center">
-            <LoadingSpinner label={`Connecting ${activeChannelTitle || 'match feed'}...`} />
+            <LoadingSpinner label={activeChannelTitle || 'Connecting...'} />
           </div>
         ) : resolveError ? (
           <div className="aspect-[16/9] rounded-xl border border-white/[0.08] bg-[#0B0B0E] flex flex-col items-center justify-center gap-3 p-6 text-center">
             <Radio className="w-7 h-7 text-zinc-500" />
-            <p className="text-xs sm:text-sm text-zinc-200 max-w-md">{resolveError}</p>
+            <p className="text-xs sm:text-sm text-zinc-200">{resolveError}</p>
             <button
               type="button"
               onClick={() => handleSelectStreamIndex(activeStreamIdx)}
-              className="px-3.5 py-2 rounded-lg bg-white text-[#0A0A0C] text-xs font-semibold hover:bg-zinc-200"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white text-[#0A0A0C] text-xs font-semibold hover:bg-zinc-200 min-h-[38px]"
             >
-              Retry Feed
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Retry</span>
             </button>
           </div>
         ) : resolvedStream ? (
@@ -277,7 +257,7 @@ export function MatchLiveTab({ detail }: MatchLiveTabProps) {
                     {activeChannelTitle}
                   </span>
                 </div>
-                <span className="font-mono text-[10px] text-zinc-400 shrink-0">Embed Player</span>
+                <Tv className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
               </div>
               <iframe
                 src={resolvedStream.url}
@@ -307,7 +287,7 @@ export function MatchLiveTab({ detail }: MatchLiveTabProps) {
         ) : (
           <div className="aspect-[16/9] rounded-xl border border-white/[0.08] bg-[#0B0B0E] flex flex-col items-center justify-center gap-2 p-6 text-center">
             <Tv className="w-7 h-7 text-zinc-600" />
-            <p className="text-sm text-zinc-300">Select a matched feed below to start watching</p>
+            <p className="text-sm text-zinc-300">Select a channel</p>
           </div>
         )}
 
@@ -316,7 +296,6 @@ export function MatchLiveTab({ detail }: MatchLiveTabProps) {
           <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
             {streamList.map((s, idx) => {
               const active = idx === activeStreamIdx;
-              const isDash = (s.link || '').toLowerCase().includes('.mpd') || s.type === 7;
               return (
                 <button
                   key={`${s.title}-${idx}`}
@@ -328,10 +307,8 @@ export function MatchLiveTab({ detail }: MatchLiveTabProps) {
                       : 'bg-[#111114] text-zinc-300 border-white/[0.08] hover:border-white/[0.2] hover:text-white'
                   }`}
                 >
+                  <Play className="w-3 h-3 fill-current" />
                   <span>{s.title || `Feed ${idx + 1}`}</span>
-                  <span className={`font-mono text-[10px] uppercase ${active ? 'text-zinc-600' : 'text-zinc-500'}`}>
-                    {isDash ? 'DASH' : 'HLS'}
-                  </span>
                 </button>
               );
             })}
@@ -341,19 +318,14 @@ export function MatchLiveTab({ detail }: MatchLiveTabProps) {
 
       {/* Matched Fixture Streams */}
       {hasEvents && (
-        <div className="rounded-xl border border-white/[0.08] bg-[#111114] p-3.5 space-y-2.5">
-          <div className="flex items-center justify-between gap-2 text-xs">
-            <span className="font-semibold text-zinc-200 inline-flex items-center gap-1.5">
-              <span className="w-1.5 h-1.5 rounded-full bg-white animate-live-dot" />
-              <span>Matched Fixture Streams</span>
-            </span>
-            <span className="font-mono text-[10px] text-zinc-500">
-              {matchData.matchedEvents[0].matchReason}
-            </span>
+        <div className="space-y-2">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
+            <Radio className="w-3.5 h-3.5 text-white" />
+            <span>Streams</span>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            {matchData.matchedEvents.map((ev) => {
+            {matchData.matchedEvents.map((ev, idx) => {
               const active = activeChannelSlug === (ev.slug || ev.id);
               return (
                 <button
@@ -367,10 +339,11 @@ export function MatchLiveTab({ detail }: MatchLiveTabProps) {
                       ev.links
                     )
                   }
-                  className={`flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg border text-left transition-colors ${
+                  style={{ '--enter-delay': `${idx * 25}ms` } as React.CSSProperties}
+                  className={`animate-card-enter flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl border text-left transition-all duration-150 ${
                     active
                       ? 'bg-[#F5F5F7] text-[#0A0A0C] border-[#F5F5F7]'
-                      : 'bg-white/[0.03] text-zinc-200 border-white/[0.07] hover:border-white/[0.2]'
+                      : 'bg-[#111114] text-zinc-200 border-white/[0.08] hover:border-white/[0.22]'
                   }`}
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
@@ -378,11 +351,11 @@ export function MatchLiveTab({ detail }: MatchLiveTabProps) {
                     <div className="min-w-0">
                       <div className="text-xs font-semibold truncate">{ev.title}</div>
                       <div className={`font-mono text-[10px] truncate ${active ? 'text-zinc-600' : 'text-zinc-500'}`}>
-                        {ev.eventType || ev.eventInfo} · {ev.links.length} feeds
+                        {ev.links.length} feeds
                       </div>
                     </div>
                   </div>
-                  <span className="font-mono text-[10px] font-semibold shrink-0">WATCH</span>
+                  <Play className="w-3.5 h-3.5 fill-current shrink-0" />
                 </button>
               );
             })}
@@ -390,26 +363,28 @@ export function MatchLiveTab({ detail }: MatchLiveTabProps) {
         </div>
       )}
 
-      {/* Matched Broadcasters */}
+      {/* Channel Cards */}
       {hasChannels && (
         <div className="space-y-2">
           <div className="flex items-center justify-between text-xs">
-            <span className="font-semibold text-zinc-200">
-              Recommended Broadcasters for {detail.leagueShort}
+            <span className="inline-flex items-center gap-1.5 font-semibold text-zinc-200">
+              <Tv className="w-3.5 h-3.5 text-zinc-400" />
+              <span>Channels</span>
             </span>
             <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
-              {matchData.matchedChannels.length} matched
+              {matchData.matchedChannels.length}
             </span>
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-            {matchData.matchedChannels.slice(0, 6).map((ch) => {
+            {matchData.matchedChannels.slice(0, 6).map((ch, idx) => {
               const active = activeChannelSlug === ch.slug;
               return (
                 <button
                   key={ch.slug}
                   type="button"
                   onClick={() => void selectChannelBySlug(ch.slug, ch.title, ch.matchReason)}
-                  className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl border text-left transition-colors min-h-[52px] ${
+                  style={{ '--enter-delay': `${idx * 25}ms` } as React.CSSProperties}
+                  className={`animate-card-enter flex items-center gap-2.5 px-3 py-2.5 rounded-xl border text-left transition-all duration-150 min-h-[54px] ${
                     active
                       ? 'bg-[#F5F5F7] text-[#0A0A0C] border-[#F5F5F7]'
                       : 'bg-[#111114] text-zinc-200 border-white/[0.08] hover:border-white/[0.22]'
@@ -418,7 +393,13 @@ export function MatchLiveTab({ detail }: MatchLiveTabProps) {
                   {ch.channelLogo ? (
                     <TeamBadge src={ch.channelLogo} name={ch.title} size="xs" />
                   ) : (
-                    <Tv className="w-4 h-4 shrink-0 text-zinc-400" />
+                    <span
+                      className={`w-8 h-8 rounded-lg inline-flex items-center justify-center font-display text-xs font-bold shrink-0 ${
+                        active ? 'bg-[#0A0A0C] text-white' : 'bg-white/[0.07] text-white'
+                      }`}
+                    >
+                      {getCricifyChannelMonogram(ch.title)}
+                    </span>
                   )}
                   <div className="min-w-0">
                     <div className="text-xs font-semibold truncate">{ch.title}</div>

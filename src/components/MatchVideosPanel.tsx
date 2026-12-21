@@ -356,34 +356,31 @@ export function MatchVideosPanel({
           className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.1] text-[11px] font-mono text-zinc-300 transition-colors min-h-[34px]"
         >
           <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
-          <span>{detail.state === 'in' ? 'Auto-sync' : 'Refresh'}</span>
+          <span>{detail.state === 'in' ? 'Sync' : 'Refresh'}</span>
         </button>
       </div>
 
       {/* Live Goal Sync Banner */}
       {awaitingGoalClips && (
-        <div className="rounded-lg border border-white/[0.09] bg-[#111114] px-3.5 py-2.5 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="w-1.5 h-1.5 rounded-full bg-white animate-live-dot shrink-0" />
-            <span className="text-xs text-zinc-200 truncate">
-              Goal scored ({recentGoals[recentGoals.length - 1]?.playerName || 'Goal'}{' '}
-              {recentGoals[recentGoals.length - 1]?.minute}) — syncing official stream clip...
-            </span>
-          </div>
-          <span className="font-mono text-[10px] text-zinc-500 shrink-0">6s poll</span>
+        <div className="rounded-lg border border-white/[0.09] bg-[#111114] px-3.5 py-2.5 flex items-center gap-2">
+          <span className="w-1.5 h-1.5 rounded-full bg-white animate-live-dot shrink-0" />
+          <span className="text-xs text-zinc-200 truncate">
+            {recentGoals[recentGoals.length - 1]?.playerName || 'Goal'}{' '}
+            {recentGoals[recentGoals.length - 1]?.minute} — syncing clip...
+          </span>
         </div>
       )}
 
-      {/* GoalHighlighter Multi-Signal Detection Windows */}
+      {/* Goal Clips Quick Jump */}
       {detectedGoals.length > 0 && (
         <div className="rounded-xl border border-white/[0.08] bg-[#111114] p-3 space-y-2.5">
           <div className="flex items-center justify-between gap-2 text-xs">
             <span className="font-semibold text-zinc-200 inline-flex items-center gap-1.5">
               <Zap className="w-3.5 h-3.5 text-white" />
-              <span>GoalHighlighter Detection</span>
+              <span>Goals</span>
             </span>
             <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
-              {detectedGoals.length} {detectedGoals.length === 1 ? 'goal window' : 'goal windows'} · 18s slice
+              {detectedGoals.length}
             </span>
           </div>
 
@@ -415,16 +412,10 @@ export function MatchVideosPanel({
                         isSelectedClip ? 'text-zinc-600' : 'text-zinc-500'
                       }`}
                     >
-                      {g.scoreBefore} → {g.scoreAfter} · {g.teamName} · {g.signals.slice(0, 2).join(' + ')}
+                      {g.scoreBefore} → {g.scoreAfter} · {g.teamName}
                     </div>
                   </div>
-                  <span
-                    className={`font-mono text-[10px] font-semibold shrink-0 tabular-nums ${
-                      isSelectedClip ? 'text-[#0A0A0C]' : 'text-zinc-300'
-                    }`}
-                  >
-                    {g.matchedClipId ? 'Clip ▸' : `${g.confidence}%`}
-                  </span>
+                  <Play className={`w-3.5 h-3.5 fill-current shrink-0 ${isSelectedClip ? 'text-[#0A0A0C]' : 'text-zinc-400'}`} />
                 </button>
               );
             })}
@@ -633,30 +624,22 @@ export function MatchVideosPanel({
           <Clapperboard className="w-7 h-7 text-zinc-600 mx-auto" />
           <p className="text-sm font-medium text-zinc-200">
             {detail.state === 'pre'
-              ? 'Match videos unlock after kickoff'
-              : detail.state === 'in'
-                ? 'Watching official HLS feeds for goal & key-moment clips'
-                : 'No official ESPN highlight clips published for this fixture'}
-          </p>
-          <p className="text-xs text-zinc-500 max-w-md mx-auto">
-            {detail.state === 'in'
-              ? 'GoalHighlighter monitors live score deltas and pulls direct stream clips from ESPN, Premier League, and Cricify.'
-              : 'Select any Cricify broadcaster replay feed below to watch match analysis and highlights.'}
+              ? 'Clips unlock at kickoff'
+              : 'No clips yet'}
           </p>
         </div>
       ) : null}
 
-      {/* Cricify Broadcast & Coverage Details Alongside ESPN */}
+      {/* Match Broadcasters & Replay Channels */}
       {hasCricifyDetails && cricifyContext && (
         <div className="rounded-xl border border-white/[0.08] bg-[#111114] p-3.5 space-y-3">
           <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/[0.06]">
             <span className="text-xs font-semibold text-zinc-200 inline-flex items-center gap-1.5">
               <Tv className="w-3.5 h-3.5 text-zinc-400" />
-              <span>Cricify Broadcast &amp; Replay Coverage</span>
+              <span>TV Channels</span>
             </span>
             <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
-              {cricifyContext.broadcasterChannels.length} matched channels ·{' '}
-              {cricifyContext.totalSportsChannels} total sports TVs
+              {cricifyContext.broadcasterChannels.length}
             </span>
           </div>
 

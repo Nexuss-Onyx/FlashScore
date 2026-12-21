@@ -287,7 +287,7 @@ export class CricifyConfigManager {
     const installUrl = `https://firebaseinstallations.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/installations`;
     const installRes = await safeFetch(installUrl, {
       method: 'POST',
-      timeoutMs: 6_000,
+      timeoutMs: 4_000,
       fetchFn: this.fetchFn,
       lookupFn: this.lookupFn,
       headers: {
@@ -317,7 +317,7 @@ export class CricifyConfigManager {
     const rcUrl = `https://firebaseremoteconfig.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/namespaces/firebase:fetch`;
     const rcRes = await safeFetch(rcUrl, {
       method: 'POST',
-      timeoutMs: 6_000,
+      timeoutMs: 4_000,
       fetchFn: this.fetchFn,
       lookupFn: this.lookupFn,
       headers: {
@@ -344,32 +344,48 @@ export class CricifyConfigManager {
     return (await rcRes.json()) as Record<string, unknown>;
   }
 
+  private async fetchSingleR2Config(
+    candidateUrl: string
+  ): Promise<Record<string, unknown>> {
+    const res = await safeFetch(candidateUrl, {
+      timeoutMs: 4_000,
+      fetchFn: this.fetchFn,
+      lookupFn: this.lookupFn,
+      headers: {
+        'User-Agent': DEFAULT_CRICIFY_USER_AGENT,
+        Accept: 'application/json, text/plain, */*',
+      },
+    });
+    if (!res.ok) {
+      throw new Error(`R2 HTTP ${res.status}`);
+    }
+    const body = await res.text();
+    if (!body.trim()) {
+      throw new Error('Empty R2 payload');
+    }
+    const merged = bakerMerge(body);
+    const parsed = JSON.parse(merged);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Invalid R2 config object');
+    }
+    return parsed as Record<string, unknown>;
+  }
+
   private async fetchR2Config(
     urls: string[]
   ): Promise<Record<string, unknown> | null> {
-    for (const candidateUrl of urls) {
+    if (urls.length === 0) return null;
+    if (urls.length === 1) {
       try {
-        const res = await safeFetch(candidateUrl, {
-          timeoutMs: 8_000,
-          fetchFn: this.fetchFn,
-          lookupFn: this.lookupFn,
-          headers: {
-            'User-Agent': DEFAULT_CRICIFY_USER_AGENT,
-            Accept: 'application/json, text/plain, */*',
-          },
-        });
-        if (!res.ok) continue;
-        const body = await res.text();
-        if (!body.trim()) continue;
-        const merged = bakerMerge(body);
-        const parsed = JSON.parse(merged);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          return parsed as Record<string, unknown>;
-        }
+        return await this.fetchSingleR2Config(urls[0]);
       } catch {
-        // try next fallback URL
+        return null;
       }
     }
-    return null;
+    try {
+      return await Promise.any(urls.map((u) => this.fetchSingleR2Config(u)));
+    } catch {
+      return null;
+    }
   }
 }

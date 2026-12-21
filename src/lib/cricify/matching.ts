@@ -16,6 +16,7 @@ import type {
   CricifyEvent,
   CricifyMatchedEvent,
   CricifyPlaylistItem,
+  CricifyStreamItem,
   CricifyVodCategorySummary,
 } from './types.ts';
 
@@ -463,4 +464,103 @@ export function buildCricifyEventSummaryText(ev: CricifyEvent): string {
     parts.push(`${ev.formats.length} ${ev.formats.length === 1 ? 'feed' : 'feeds'}`);
   }
   return parts.join(' · ') || 'Cricify Event';
+}
+
+export function scoreCricifyStreamCandidate(item: CricifyStreamItem): number {
+  const link = (item.link || '').toLowerCase();
+  const title = (item.title || '').toLowerCase();
+  const drm = `${item.drmType || ''} ${item.api || ''}`.toLowerCase();
+  let score = 0;
+
+  if (link.includes('.m3u8') || item.type === 4) {
+    score += 45;
+  } else if (link.includes('.mpd') || item.type === 7) {
+    score += 22;
+  } else if (/\.(mp4|ts|flv)(?:[?#]|$)/i.test(link)) {
+    score += 30;
+  }
+
+  if (/widevine|playready/i.test(drm)) {
+    score -= 60;
+  } else if (drm.includes('clearkey') || item.type === 7) {
+    score += 5;
+  }
+
+  if (/\b(hd1|hd2|xtra|fhd|1080|english|direct)\b/i.test(title)) {
+    score += 8;
+  }
+
+  return score;
+}
+
+export function sortCricifyStreamCandidates(
+  items: CricifyStreamItem[]
+): CricifyStreamItem[] {
+  return [...items]
+    .map((item, idx) => ({ item, idx, score: scoreCricifyStreamCandidate(item) }))
+    .sort((a, b) => b.score - a.score || a.idx - b.idx)
+    .map((entry) => entry.item);
+}
+
+const KNOWN_SHORT_PREFIXES = new Set([
+  'TNT',
+  'SKY',
+  'PTV',
+  'FOX',
+  'CBS',
+  'NBC',
+  'TSN',
+  'ESPN',
+  'DAZN',
+  'BEIN',
+  'SONY',
+  'HBO',
+  'BBC',
+  'CNN',
+  'TNT1',
+]);
+
+export function getCricifyChannelMonogram(title: string): string {
+  const cleaned = (title || '')
+    .replace(/[^a-zA-Z0-9\s]/g, ' ')
+    .trim();
+  if (!cleaned) return 'TV';
+
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  const first = words[0].toUpperCase();
+  if (KNOWN_SHORT_PREFIXES.has(first)) {
+    return first.slice(0, 4);
+  }
+  if (words.length === 1) {
+    return first.slice(0, 3);
+  }
+  if (/^\d+$/.test(words[words.length - 1]) && words.length >= 2) {
+    const initials = words
+      .slice(0, -1)
+      .map((w) => w[0]?.toUpperCase() || '')
+      .join('')
+      .slice(0, 2);
+    return `${initials}${words[words.length - 1]}`.slice(0, 3);
+  }
+  const initials = words
+    .map((w) => w[0]?.toUpperCase() || '')
+    .join('')
+    .slice(0, 3);
+  return initials.length >= 2 ? initials : first.slice(0, 3);
+}
+
+export function selectCricifyChannelCategories(
+  categories: CricifyCategory[]
+): CricifyVodCategorySummary[] {
+  const excluded = new Set(['live-events', 'events', 'channels']);
+  const eligible = categories
+    .filter((c) => !c.hasPlaylist && c.slug && !excluded.has(c.slug.toLowerCase()))
+    .map((c) => ({ id: c.id, title: c.title, slug: c.slug }));
+
+  return eligible.sort((a, b) => {
+    const aSports = a.slug.toLowerCase() === 'sports' ? 0 : 1;
+    const bSports = b.slug.toLowerCase() === 'sports' ? 0 : 1;
+    if (aSports !== bSports) return aSports - bSports;
+    return 0;
+  });
 }

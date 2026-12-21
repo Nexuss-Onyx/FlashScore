@@ -97,10 +97,10 @@ export function DesktopPrefsButton({
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
               <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-400">
-                Graphics Profile
+                Graphics
               </span>
               <span className="font-mono text-[10px] text-zinc-500">
-                {effectiveEco ? 'Eco active' : 'Smooth active'}
+                {effectiveEco ? 'Eco' : 'Smooth'}
               </span>
             </div>
             <div className="grid grid-cols-3 gap-1 bg-[#0A0A0C] p-1 rounded-lg border border-white/[0.06]">
@@ -119,9 +119,6 @@ export function DesktopPrefsButton({
                 </button>
               ))}
             </div>
-            <p className="text-[11px] text-zinc-500 leading-snug">
-              Eco reduces blur effects and trims video buffer RAM for older Linux HDD desktops.
-            </p>
           </div>
 
           <div className="space-y-1 pt-2 border-t border-white/[0.07]">

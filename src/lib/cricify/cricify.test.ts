@@ -788,3 +788,65 @@ test('Cricify matching helpers match fixtures, broadcasters, playlists, and VOD 
   assert.deepEqual(vodCats.map((c) => c.id), ['205', '18']);
 });
 
+test('Cricify stream ranking, channel monograms, and live channel categories work reliably', async () => {
+  const {
+    scoreCricifyStreamCandidate,
+    sortCricifyStreamCandidates,
+    getCricifyChannelMonogram,
+    selectCricifyChannelCategories,
+  } = await import('./matching.ts');
+
+  const dashWidevine = {
+    title: 'Main',
+    link: 'https://cdn.example.com/a.mpd',
+    api: 'widevine*https://lic.example.com',
+    type: 7,
+    headers: {},
+    drmType: 'widevine',
+    drmLicense: null,
+    geo: null,
+  };
+  const dashClearKey = {
+    title: 'Backup DASH',
+    link: 'https://cdn.example.com/b.mpd',
+    api: '00112233445566778899aabbccddeeff:ffeeddccbbaa99887766554433221100',
+    type: 7,
+    headers: {},
+    drmType: 'clearkey',
+    drmLicense: null,
+    geo: null,
+  };
+  const hlsHd = {
+    title: 'HD1',
+    link: 'https://cdn.example.com/c.m3u8',
+    api: null,
+    type: 0,
+    headers: {},
+    drmType: null,
+    drmLicense: null,
+    geo: null,
+  };
+
+  assert.ok(scoreCricifyStreamCandidate(hlsHd) > scoreCricifyStreamCandidate(dashClearKey));
+  assert.ok(scoreCricifyStreamCandidate(dashClearKey) > scoreCricifyStreamCandidate(dashWidevine));
+  const sorted = sortCricifyStreamCandidates([dashWidevine, dashClearKey, hlsHd]);
+  assert.equal(sorted[0].title, 'HD1');
+  assert.equal(sorted[1].title, 'Backup DASH');
+  assert.equal(sorted[2].title, 'Main');
+
+  assert.equal(getCricifyChannelMonogram('TNT Sports 1'), 'TNT');
+  assert.equal(getCricifyChannelMonogram('beIN SPORTS 1'), 'BEIN');
+  assert.equal(getCricifyChannelMonogram('Star Sports 1'), 'SS1');
+  assert.equal(getCricifyChannelMonogram('Eurosport'), 'EUR');
+  assert.equal(getCricifyChannelMonogram(''), 'TV');
+
+  const chCats = selectCricifyChannelCategories([
+    { id: '1', title: 'Live Events', slug: 'live-events', image: '', catLink: null, catLinkHeaders: null, hasPlaylist: false, isEncrypted: false, playlistPath: null, playlistFallbackPath: null, channelEndpoint: 'categories/live-events.txt' },
+    { id: '2', title: 'News', slug: 'news', image: '', catLink: null, catLinkHeaders: null, hasPlaylist: false, isEncrypted: false, playlistPath: null, playlistFallbackPath: null, channelEndpoint: 'categories/news.txt' },
+    { id: '3', title: 'Sports', slug: 'sports', image: '', catLink: null, catLinkHeaders: null, hasPlaylist: false, isEncrypted: false, playlistPath: null, playlistFallbackPath: null, channelEndpoint: 'categories/sports.txt' },
+    { id: '4', title: 'VOD', slug: 'vod', image: '', catLink: 'https://vod.example.com/list.m3u', catLinkHeaders: null, hasPlaylist: true, isEncrypted: false, playlistPath: 'https://vod.example.com/list.m3u', playlistFallbackPath: null, channelEndpoint: 'categories/vod.txt' },
+  ]);
+  assert.deepEqual(chCats.map((c) => c.slug), ['sports', 'news']);
+});
+
+

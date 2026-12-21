@@ -77,8 +77,7 @@ export function FormAndH2H({
     return (
       <div className="py-16 text-center space-y-2">
         <History className="w-7 h-7 text-zinc-600 mx-auto" />
-        <p className="text-sm text-zinc-300 font-medium">No form history available</p>
-        <p className="text-xs text-zinc-500">Recent results will appear once scheduled fixtures sync.</p>
+        <p className="text-sm text-zinc-300 font-medium">No form data</p>
       </div>
     );
   }

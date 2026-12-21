@@ -87,12 +87,56 @@ body,
   }
 }
 
+@keyframes cardEnter {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes eqBar {
+  0%, 100% {
+    transform: scaleY(0.32);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
 .animate-live-dot {
   animation: livePulse 1.6s ease-in-out infinite;
 }
 
+.animate-card-enter {
+  animation: cardEnter 280ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation-delay: var(--enter-delay, 0ms);
+}
+
+.animate-eq-1 {
+  transform-origin: bottom;
+  animation: eqBar 750ms ease-in-out infinite;
+}
+
+.animate-eq-2 {
+  transform-origin: bottom;
+  animation: eqBar 620ms ease-in-out 180ms infinite;
+}
+
+.animate-eq-3 {
+  transform-origin: bottom;
+  animation: eqBar 820ms ease-in-out 90ms infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .animate-live-dot {
+  .animate-live-dot,
+  .animate-card-enter,
+  .animate-eq-1,
+  .animate-eq-2,
+  .animate-eq-3 {
     animation: none;
   }
 }
@@ -103,7 +147,10 @@ html[data-perf="low"] * {
   -webkit-backdrop-filter: none !important;
 }
 
-html[data-perf="low"] .animate-live-dot {
+html[data-perf="low"] .animate-live-dot,
+html[data-perf="low"] .animate-card-enter,
+html[data-perf="low"] .animate-eq-1,
+html[data-perf="low"] .animate-eq-2,
+html[data-perf="low"] .animate-eq-3 {
   animation: none !important;
 }
-

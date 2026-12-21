@@ -12,8 +12,7 @@ export function MatchStatsPanel({ stats, home, away }: MatchStatsPanelProps) {
     return (
       <div className="py-16 text-center space-y-2">
         <BarChart3 className="w-7 h-7 text-zinc-600 mx-auto" />
-        <p className="text-sm text-zinc-300 font-medium">Statistics unavailable</p>
-        <p className="text-xs text-zinc-500">Live match metrics populate once the ball is in play.</p>
+        <p className="text-sm text-zinc-300 font-medium">No stats yet</p>
       </div>
     );
   }

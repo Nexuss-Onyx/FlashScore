@@ -45,12 +45,7 @@ export function CommentaryFeed({
       <div className="py-16 text-center space-y-2">
         <Radio className="w-7 h-7 text-zinc-600 mx-auto" />
         <p className="text-sm text-zinc-300 font-medium">
-          {state === 'pre' ? 'Broadcast starts at kickoff' : 'No live commentary yet'}
-        </p>
-        <p className="text-xs text-zinc-500">
-          {state === 'pre'
-            ? 'Check Lineups & Form while teams warm up.'
-            : 'Minute-by-minute updates appear automatically.'}
+          {state === 'pre' ? 'Starts at kickoff' : 'No commentary yet'}
         </p>
       </div>
     );
