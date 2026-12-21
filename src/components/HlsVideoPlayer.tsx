@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import Hls from 'hls.js';
+import type HlsType from 'hls.js';
 import {
+  ExternalLink,
   Maximize2,
   Minimize2,
   Pause,
@@ -11,6 +12,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { isTauriRuntime, openStreamInExternalPlayer } from '../lib/desktop';
 import { resolveManualQualityLevel } from '../lib/football';
 import type { MatchVideoDrmConfig } from '../lib/types';
 
@@ -146,7 +148,7 @@ export function HlsVideoPlayer({
 }: HlsVideoPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const hlsRef = useRef<Hls | null>(null);
+  const hlsRef = useRef<HlsType | null>(null);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const shakaRef = useRef<any>(null);
   const hideTimerRef = useRef<number | null>(null);
@@ -181,6 +183,11 @@ export function HlsVideoPlayer({
       setControlsVisible(false);
     }, 3500);
   }, []);
+
+  const isEcoMode =
+    typeof document !== 'undefined' &&
+    document.documentElement.getAttribute('data-perf') === 'low';
+  const showExternalPlayer = isTauriRuntime();
 
   useEffect(() => {
     const onFsChange = () => {
@@ -369,7 +376,7 @@ export function HlsVideoPlayer({
       };
     }
 
-    const buildQualityOptions = (hls: Hls): QualityOption[] => {
+    const buildQualityOptions = (hls: HlsType): QualityOption[] => {
       const seenHeights = new Set<number>();
       const opts: QualityOption[] = [];
       for (let i = hls.levels.length - 1; i >= 0; i--) {
@@ -389,96 +396,124 @@ export function HlsVideoPlayer({
 
     let fatalRecoveryCount = 0;
 
-    if (Hls.isSupported() && useHls) {
-      const hls = new Hls({
-        enableWorker: true,
-        lowLatencyMode: false,
-        enableInterstitialPlayback: false,
-        interstitialsController: undefined,
-        liveSyncDuration: isLive ? 30 : undefined,
-        liveMaxLatencyDuration: isLive ? 44 : undefined,
-        maxLiveSyncPlaybackRate: isLive ? 1.04 : 1,
-        maxBufferLength: 36,
-        maxMaxBufferLength: 60,
-        backBufferLength: 30,
-        startLevel: -1,
-        abrEwmaDefaultEstimate: 2_800_000,
-        abrBandWidthFactor: 0.9,
-        abrBandWidthUpFactor: 0.75,
-        fragLoadingTimeOut: 9000,
-        manifestLoadingTimeOut: 9000,
-      });
+    if (useHls) {
+      void (async () => {
+        try {
+          const hlsModule = await import('hls.js');
+          if (cancelled) return;
+          const Hls = hlsModule.default;
 
-      hlsRef.current = hls;
-
-      const applyLockedQualityIfSet = () => {
-        const lockedHeight = manualHeightRef.current;
-        if (lockedHeight === null) {
-          setSelectedLevel(-1);
-          return;
-        }
-        const chosen = resolveManualQualityLevel(hls.levels, lockedHeight);
-        if (chosen >= 0) {
-          hls.startLevel = chosen;
-          hls.currentLevel = chosen;
-          hls.nextLevel = chosen;
-          hls.loadLevel = chosen;
-          setSelectedLevel(chosen);
-        }
-      };
-
-      hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        setQualities(buildQualityOptions(hls));
-        applyLockedQualityIfSet();
-        void attemptPlay(video);
-      });
-
-      hls.on(Hls.Events.LEVEL_SWITCHED, (_ev, data) => {
-        const lvl = hls.levels[data.level];
-        if (lvl?.height) {
-          setActiveAutoHeight(lvl.height);
-        }
-        const lockedHeight = manualHeightRef.current;
-        if (lockedHeight !== null) {
-          const targetIdx = resolveManualQualityLevel(hls.levels, lockedHeight);
-          if (targetIdx >= 0 && hls.nextLevel !== targetIdx) {
-            hls.currentLevel = targetIdx;
-            hls.nextLevel = targetIdx;
-            hls.loadLevel = targetIdx;
-            setSelectedLevel(targetIdx);
-          }
-        }
-      });
-
-      hls.on(Hls.Events.FRAG_BUFFERED, () => {
-        setBuffering(false);
-      });
-
-      hls.on(Hls.Events.ERROR, (_ev, data) => {
-        if (!data.fatal) return;
-        fatalRecoveryCount += 1;
-        if (fatalRecoveryCount <= 2) {
-          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-            hls.startLoad();
+          if (!Hls.isSupported()) {
+            if (video.canPlayType('application/vnd.apple.mpegurl')) {
+              video.src = src;
+              void attemptPlay(video);
+            } else if (fallbackMp4) {
+              video.src = fallbackMp4;
+              void attemptPlay(video);
+            } else {
+              reportPlaybackError('Live playback is not supported in this browser.');
+            }
             return;
           }
-          if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-            hls.recoverMediaError();
-            return;
+
+          const hls = new Hls({
+            enableWorker: true,
+            lowLatencyMode: false,
+            enableInterstitialPlayback: false,
+            interstitialsController: undefined,
+            liveSyncDuration: isLive ? 30 : undefined,
+            liveMaxLatencyDuration: isLive ? 44 : undefined,
+            maxLiveSyncPlaybackRate: isLive ? 1.04 : 1,
+            maxBufferLength: isEcoMode ? 20 : 36,
+            maxMaxBufferLength: isEcoMode ? 32 : 60,
+            backBufferLength: isEcoMode ? 12 : 30,
+            startLevel: -1,
+            abrEwmaDefaultEstimate: 2_800_000,
+            abrBandWidthFactor: 0.9,
+            abrBandWidthUpFactor: 0.75,
+            fragLoadingTimeOut: 9000,
+            manifestLoadingTimeOut: 9000,
+          });
+
+          hlsRef.current = hls;
+
+          const applyLockedQualityIfSet = () => {
+            const lockedHeight = manualHeightRef.current;
+            if (lockedHeight === null) {
+              setSelectedLevel(-1);
+              return;
+            }
+            const chosen = resolveManualQualityLevel(hls.levels, lockedHeight);
+            if (chosen >= 0) {
+              hls.startLevel = chosen;
+              hls.currentLevel = chosen;
+              hls.nextLevel = chosen;
+              hls.loadLevel = chosen;
+              setSelectedLevel(chosen);
+            }
+          };
+
+          hls.on(Hls.Events.MANIFEST_PARSED, () => {
+            setQualities(buildQualityOptions(hls));
+            applyLockedQualityIfSet();
+            void attemptPlay(video);
+          });
+
+          hls.on(Hls.Events.LEVEL_SWITCHED, (_ev, data) => {
+            const lvl = hls.levels[data.level];
+            if (lvl?.height) {
+              setActiveAutoHeight(lvl.height);
+            }
+            const lockedHeight = manualHeightRef.current;
+            if (lockedHeight !== null) {
+              const targetIdx = resolveManualQualityLevel(hls.levels, lockedHeight);
+              if (targetIdx >= 0 && hls.nextLevel !== targetIdx) {
+                hls.currentLevel = targetIdx;
+                hls.nextLevel = targetIdx;
+                hls.loadLevel = targetIdx;
+                setSelectedLevel(targetIdx);
+              }
+            }
+          });
+
+          hls.on(Hls.Events.FRAG_BUFFERED, () => {
+            setBuffering(false);
+          });
+
+          hls.on(Hls.Events.ERROR, (_ev, data) => {
+            if (!data.fatal) return;
+            fatalRecoveryCount += 1;
+            if (fatalRecoveryCount <= 2) {
+              if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+                hls.startLoad();
+                return;
+              }
+              if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+                hls.recoverMediaError();
+                return;
+              }
+            }
+            if (fallbackMp4) {
+              hls.destroy();
+              hlsRef.current = null;
+              video.src = fallbackMp4;
+              void attemptPlay(video);
+            } else {
+              reportPlaybackError('Stream signal unavailable or blocked. Try retry or switch feed.');
+            }
+          });
+
+          hls.loadSource(src);
+          hls.attachMedia(video);
+        } catch {
+          if (fallbackMp4) {
+            video.src = fallbackMp4;
+            void attemptPlay(video);
+          } else {
+            reportPlaybackError('Unable to initialize HLS player.');
           }
         }
-        if (fallbackMp4) {
-          hls.destroy();
-          hlsRef.current = null;
-          video.src = fallbackMp4;
-          void attemptPlay(video);
-        } else {
-          reportPlaybackError('Stream signal unavailable or blocked. Try retry or switch feed.');
-        }
-      });
-
-      hls.loadSource(src);
-      hls.attachMedia(video);
+      })();
     } else if (video.canPlayType('application/vnd.apple.mpegurl') || !useHls) {
       video.src = src;
       void attemptPlay(video);
@@ -669,6 +704,32 @@ export function HlsVideoPlayer({
     setBuffering(true);
     setRetryNonce((n) => n + 1);
   };
+
+  // Desktop keyboard shortcuts while player is mounted: M (mute), F (fullscreen), Space (play/pause)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inInput =
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.tagName === 'SELECT' ||
+        target?.isContentEditable;
+      if (inInput || e.metaKey || e.ctrlKey || e.altKey) return;
+      const key = e.key.toLowerCase();
+      if (key === 'm') {
+        e.preventDefault();
+        handleToggleMute();
+      } else if (key === 'f') {
+        e.preventDefault();
+        void handleToggleFullscreen();
+      } else if (key === ' ' && (isHovered || isFullscreen)) {
+        e.preventDefault();
+        handleTogglePlay();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
 
   const activeQualityLabel = useMemo(() => {
     if (manualHeight === null || selectedLevel === -1) {
@@ -958,6 +1019,18 @@ export function HlsVideoPlayer({
                     </button>
                   ))}
                 </div>
+              )}
+
+              {showExternalPlayer && (
+                <button
+                  type="button"
+                  onClick={() => void openStreamInExternalPlayer(src, title)}
+                  title="Open in mpv / VLC (hardware-decoded)"
+                  aria-label="Open stream in external player"
+                  className="p-2 rounded-lg bg-white/10 hover:bg-white/20 text-white transition-colors min-h-[38px] min-w-[38px] flex items-center justify-center"
+                >
+                  <ExternalLink className="w-4 h-4" />
+                </button>
               )}
 
               <button

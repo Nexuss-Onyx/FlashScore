@@ -2,6 +2,7 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
+import zlib from 'zlib';
 import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
@@ -25,6 +26,31 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+        },
+      },
+      {
+        name: 'precompress-dist-gzip',
+        apply: 'build',
+        closeBundle(error?: Error): void {
+          if (error) return;
+          const distDir = path.resolve(__dirname, 'dist');
+          const walk = (dir: string) => {
+            if (!fs.existsSync(dir)) return;
+            for (const entry of fs.readdirSync(dir, {withFileTypes: true})) {
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) {
+                walk(full);
+              } else if (/\.(js|mjs|css|html|svg)$/i.test(entry.name)) {
+                const raw = fs.readFileSync(full);
+                if (raw.byteLength < 1024) continue;
+                const gz = zlib.gzipSync(raw, {level: 9});
+                if (gz.byteLength < raw.byteLength) {
+                  fs.writeFileSync(`${full}.gz`, gz);
+                }
+              }
+            }
+          };
+          walk(distDir);
         },
       },
     ],

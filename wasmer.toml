@@ -1,7 +1,0 @@
-[package]
-name = "nexuss0781/flashscore-cricify"
-version = "0.1.0"
-private = true
-
-[fs]
-"/dist" = "./dist"

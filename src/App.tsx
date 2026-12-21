@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Globe,
   Newspaper,
@@ -41,14 +41,52 @@ import type {
   TeamProfilePayload,
   TeamRef,
 } from './lib/types';
-import { ClubDrawer } from './components/ClubDrawer';
+import {
+  isTotalScoresFailure,
+  shouldAcceptScoresPayload,
+} from './lib/perf';
+import {
+  applyPerfModeAttribute,
+  loadPerfMode,
+  type PerfMode,
+  savePerfMode,
+} from './lib/desktop';
+import { AppStatusStrip } from './components/AppStatusStrip';
+import { DesktopPrefsButton } from './components/DesktopPrefsButton';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { BrandMark, TeamBadge } from './components/Icons';
-import { LiveStreamView } from './components/LiveStreamView';
 import { MatchCenter } from './components/MatchCenter';
 import { MatchListPanel, type StatusFilter } from './components/MatchListPanel';
-import { NewsView, type NewsNavMode } from './components/NewsView';
-import { PlayerDrawer, type PlayerDrawerSeed } from './components/PlayerDrawer';
-import { StandingsTable } from './components/StandingsTable';
+import type { NewsNavMode } from './components/NewsView';
+import type { PlayerDrawerSeed } from './components/PlayerDrawer';
+
+const ClubDrawer = lazy(() =>
+  import('./components/ClubDrawer').then((m) => ({ default: m.ClubDrawer }))
+);
+const LiveStreamView = lazy(() =>
+  import('./components/LiveStreamView').then((m) => ({ default: m.LiveStreamView }))
+);
+const NewsView = lazy(() =>
+  import('./components/NewsView').then((m) => ({ default: m.NewsView }))
+);
+const PlayerDrawer = lazy(() =>
+  import('./components/PlayerDrawer').then((m) => ({ default: m.PlayerDrawer }))
+);
+const StandingsTable = lazy(() =>
+  import('./components/StandingsTable').then((m) => ({ default: m.StandingsTable }))
+);
+
+function ViewFallback() {
+  return (
+    <main className="flex-1 overflow-y-auto p-6">
+      <div className="max-w-5xl mx-auto space-y-4">
+        <div className="h-8 w-48 rounded-lg skeleton-shimmer" />
+        <div className="h-64 rounded-xl skeleton-shimmer" />
+        <div className="h-40 rounded-xl skeleton-shimmer" />
+      </div>
+    </main>
+  );
+}
 
 type AppView = 'scores' | 'live' | 'news' | 'tables' | 'saved';
 
@@ -78,6 +116,17 @@ export default function App() {
   const [allMatches, setAllMatches] = useState<MatchListItem[]>([]);
   const [scoresLoading, setScoresLoading] = useState<boolean>(true);
   const [scoresError, setScoresError] = useState<string | null>(null);
+  const [serverDown, setServerDown] = useState<boolean>(false);
+  const [perfMode, setPerfMode] = useState<PerfMode>(() => loadPerfMode());
+  const [effectiveEco, setEffectiveEco] = useState<boolean>(() =>
+    applyPerfModeAttribute(loadPerfMode())
+  );
+
+  const handleChangePerfMode = useCallback((mode: PerfMode) => {
+    setPerfMode(mode);
+    savePerfMode(mode);
+    setEffectiveEco(applyPerfModeAttribute(mode));
+  }, []);
 
   const [pinnedIds, setPinnedIds] = useState<Set<string>>(() => loadPinnedMatches());
   const [selectedMatch, setSelectedMatch] = useState<MatchListItem | null>(null);
@@ -140,10 +189,14 @@ export default function App() {
 
   const selectedMatchRef = useRef<MatchListItem | null>(null);
   selectedMatchRef.current = selectedMatch;
+  const allMatchesRef = useRef<MatchListItem[]>(allMatches);
+  allMatchesRef.current = allMatches;
   const detailCacheRef = useRef<Map<string, MatchDetailPayload>>(new Map());
   const prefetchingRef = useRef<Set<string>>(new Set());
   const scoresInFlightRef = useRef<boolean>(false);
   const requestedPhotosRef = useRef<Set<string>>(new Set());
+  const liveChannelsLoadedRef = useRef<boolean>(false);
+  const scoresRetryTimerRef = useRef<number | null>(null);
 
   // Persist pinned matches in localStorage
   useEffect(() => {
@@ -163,9 +216,9 @@ export default function App() {
     });
   }, []);
 
-  // Fetch scoreboard for selected date (guarded against overlapping silent polls)
+  // Fetch scoreboard for selected date (guarded against overlapping polls & transient outages)
   const fetchScores = useCallback(
-    async (dateKey: string, silent = false, forceFresh = false) => {
+    async (dateKey: string, silent = false, forceFresh = false, isRetry = false) => {
       if (silent && scoresInFlightRef.current) return;
       scoresInFlightRef.current = true;
       if (!silent) setScoresLoading(true);
@@ -175,7 +228,27 @@ export default function App() {
         const res = await fetch(`/api/scores?${qs}`);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data: ScoresResponse = await res.json();
+
+        const totalFail = isTotalScoresFailure(data, LEAGUES.length);
+        const accept = shouldAcceptScoresPayload(allMatchesRef.current, data, LEAGUES.length);
+
+        if (!accept) {
+          if (allMatchesRef.current.length === 0) {
+            setScoresError('Live data source is temporarily slow. Retrying...');
+          }
+          if (!isRetry) {
+            if (scoresRetryTimerRef.current) window.clearTimeout(scoresRetryTimerRef.current);
+            scoresRetryTimerRef.current = window.setTimeout(() => {
+              void fetchScores(dateKey, allMatchesRef.current.length > 0, false, true);
+            }, 2_000);
+          } else if (allMatchesRef.current.length === 0 && totalFail) {
+            setScoresError('Could not load fixtures right now.');
+          }
+          return;
+        }
+
         setAllMatches(data.matches);
+        setServerDown(false);
 
         // Auto-select first live (or first available) match on initial desktop load
         if (!selectedMatchRef.current && data.matches.length > 0) {
@@ -184,7 +257,16 @@ export default function App() {
           setActiveMatchTab(getDefaultMatchTab(initial.state));
         }
       } catch {
-        if (!silent) setScoresError('Could not load fixtures right now.');
+        setServerDown(true);
+        if (!silent && allMatchesRef.current.length === 0) {
+          setScoresError('Could not load fixtures right now.');
+        }
+        if (!isRetry && allMatchesRef.current.length === 0) {
+          if (scoresRetryTimerRef.current) window.clearTimeout(scoresRetryTimerRef.current);
+          scoresRetryTimerRef.current = window.setTimeout(() => {
+            void fetchScores(dateKey, false, true, true);
+          }, 2_000);
+        }
       } finally {
         scoresInFlightRef.current = false;
         if (!silent) setScoresLoading(false);
@@ -195,6 +277,12 @@ export default function App() {
 
   useEffect(() => {
     void fetchScores(selectedDate, false, selectedDate === todayKey);
+    return () => {
+      if (scoresRetryTimerRef.current) {
+        window.clearTimeout(scoresRetryTimerRef.current);
+        scoresRetryTimerRef.current = null;
+      }
+    };
   }, [selectedDate, todayKey, fetchScores]);
 
   // Autonomous live scoreboard refresh every 1s while visible, plus instant catch-up on tab focus or reconnect
@@ -586,6 +674,8 @@ export default function App() {
   );
 
   useEffect(() => {
+    if (view !== 'live' || liveChannelsLoadedRef.current) return;
+    liveChannelsLoadedRef.current = true;
     fetch('/api/streams/live')
       .then((r) => (r.ok ? r.json() : null))
       .then((data: LiveStreamsResponse | null) => {
@@ -594,9 +684,9 @@ export default function App() {
         }
       })
       .catch(() => {
-        // Keep bundled fallback channel list
+        liveChannelsLoadedRef.current = false;
       });
-  }, []);
+  }, [view]);
 
   // Filter matches by league / saved / search (status filter is counted per view inside MatchListPanel)
   const leagueAndSearchFiltered = useMemo(() => {
@@ -872,11 +962,15 @@ export default function App() {
     });
   }, [matchDetail, openPlayerDrawer]);
 
-  // Global keyboard shortcut: "/" or Cmd/Ctrl+K opens search, Escape closes search
+  // Desktop keyboard shortcuts: 1-5 tabs, "/" or Cmd/Ctrl+K search, R refresh, Escape close
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      const inInput = target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA';
+      const inInput =
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.tagName === 'SELECT' ||
+        target?.isContentEditable;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setSearchOpen(true);
@@ -886,11 +980,32 @@ export default function App() {
       } else if (e.key === 'Escape' && searchOpen && !drawerClub && !drawerPlayer) {
         setSearchQuery('');
         setSearchOpen(false);
+      } else if (!inInput && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (e.key === '1') {
+          setView('scores');
+          setMobileMatchOpen(false);
+        } else if (e.key === '2') {
+          setView('live');
+          setMobileMatchOpen(false);
+        } else if (e.key === '3') {
+          setView('tables');
+        } else if (e.key === '4') {
+          setView('news');
+        } else if (e.key === '5') {
+          setView('saved');
+          setStatusFilter('all');
+          setMobileMatchOpen(false);
+        } else if (e.key.toLowerCase() === 'r') {
+          void fetchScores(selectedDate, false, true);
+          if (selectedMatchRef.current) {
+            void fetchMatchSummary(selectedMatchRef.current, true, true);
+          }
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [searchOpen, drawerClub, drawerPlayer]);
+  }, [searchOpen, drawerClub, drawerPlayer, selectedDate, fetchScores, fetchMatchSummary]);
 
   const handleSelectMatch = useCallback((match: MatchListItem) => {
     setSelectedMatch(match);
@@ -1036,45 +1151,75 @@ export default function App() {
               <span className="hidden sm:inline">Search</span>
             </button>
           )}
+          <DesktopPrefsButton
+            perfMode={perfMode}
+            effectiveEco={effectiveEco}
+            onChangePerfMode={handleChangePerfMode}
+            onRefreshAll={() => {
+              void fetchScores(selectedDate, false, true);
+              if (selectedMatchRef.current) {
+                void fetchMatchSummary(selectedMatchRef.current, false, true);
+              }
+            }}
+          />
         </div>
       </header>
 
+      <AppStatusStrip
+        serverDown={serverDown}
+        onRecovered={() => {
+          setServerDown(false);
+          void fetchScores(selectedDate, false, true);
+          if (selectedMatchRef.current) {
+            void fetchMatchSummary(selectedMatchRef.current, true, true);
+          }
+        }}
+      />
+
       {/* Main Workspace */}
       {view === 'live' ? (
-        <LiveStreamView
-          channels={liveChannels}
-          activeChannelId={activeLiveChannelId}
-          onSelectChannel={setActiveLiveChannelId}
-          liveMatches={liveMatchesList}
-          onOpenMatch={(match, initialTab) => {
-            setSelectedMatch(match);
-            setActiveMatchTab(initialTab || getDefaultMatchTab(match.state));
-            setView('scores');
-            setMobileMatchOpen(true);
-          }}
-        />
+        <ErrorBoundary scope="panel" label="Live Stream">
+          <Suspense fallback={<ViewFallback />}>
+            <LiveStreamView
+              channels={liveChannels}
+              activeChannelId={activeLiveChannelId}
+              onSelectChannel={setActiveLiveChannelId}
+              liveMatches={liveMatchesList}
+              onOpenMatch={(match, initialTab) => {
+                setSelectedMatch(match);
+                setActiveMatchTab(initialTab || getDefaultMatchTab(match.state));
+                setView('scores');
+                setMobileMatchOpen(true);
+              }}
+            />
+          </Suspense>
+        </ErrorBoundary>
       ) : view === 'news' ? (
-        <NewsView
-          mode={newsMode}
-          onModeChange={setNewsMode}
-          selectedCategory={selectedNewsCategory}
-          onSelectCategory={setSelectedNewsCategory}
-          allData={newsCache['all'] || null}
-          allLoading={newsLoading}
-          allError={newsError}
-          onRetryAll={() => void fetchNewsForTarget(null, false, true)}
-          categoriesData={newsCategories}
-          categoriesLoading={newsCategoriesLoading}
-          categoriesError={newsCategoriesError}
-          onRetryCategories={() => void fetchNewsCategories(false, true)}
-          categoryFeed={selectedNewsCategory ? newsCache[getNewsCacheKey(selectedNewsCategory)] || null : null}
-          categoryFeedLoading={newsLoading}
-          categoryFeedError={newsError}
-          onRetryCategoryFeed={() => {
-            if (selectedNewsCategory) void fetchNewsForTarget(selectedNewsCategory, false, true);
-          }}
-          searchQuery={searchQuery}
-        />
+        <ErrorBoundary scope="panel" label="News">
+          <Suspense fallback={<ViewFallback />}>
+            <NewsView
+              mode={newsMode}
+              onModeChange={setNewsMode}
+              selectedCategory={selectedNewsCategory}
+              onSelectCategory={setSelectedNewsCategory}
+              allData={newsCache['all'] || null}
+              allLoading={newsLoading}
+              allError={newsError}
+              onRetryAll={() => void fetchNewsForTarget(null, false, true)}
+              categoriesData={newsCategories}
+              categoriesLoading={newsCategoriesLoading}
+              categoriesError={newsCategoriesError}
+              onRetryCategories={() => void fetchNewsCategories(false, true)}
+              categoryFeed={selectedNewsCategory ? newsCache[getNewsCacheKey(selectedNewsCategory)] || null : null}
+              categoryFeedLoading={newsLoading}
+              categoryFeedError={newsError}
+              onRetryCategoryFeed={() => {
+                if (selectedNewsCategory) void fetchNewsForTarget(selectedNewsCategory, false, true);
+              }}
+              searchQuery={searchQuery}
+            />
+          </Suspense>
+        </ErrorBoundary>
       ) : view === 'tables' ? (
         <main className="flex-1 overflow-y-auto pb-20 md:pb-8">
           <div className="max-w-5xl mx-auto px-4 sm:px-6 py-6 space-y-6">
@@ -1121,14 +1266,16 @@ export default function App() {
             </div>
 
             <div className="rounded-xl border border-white/[0.08] bg-[#111114] p-4 sm:p-6">
-              <StandingsTable
-                standings={standingsCache[tableLeague] || null}
-                loading={standingsLoading}
-                error={standingsError}
-                unavailableTeamIds={unavailableTeamIds}
-                onRetry={() => void fetchStandings(tableLeague)}
-                onSelectTeam={(teamId) => void openClubDrawer(tableLeague, teamId)}
-              />
+              <Suspense fallback={<div className="h-64 rounded-xl skeleton-shimmer" />}>
+                <StandingsTable
+                  standings={standingsCache[tableLeague] || null}
+                  loading={standingsLoading}
+                  error={standingsError}
+                  unavailableTeamIds={unavailableTeamIds}
+                  onRetry={() => void fetchStandings(tableLeague)}
+                  onSelectTeam={(teamId) => void openClubDrawer(tableLeague, teamId)}
+                />
+              </Suspense>
             </div>
           </div>
         </main>
@@ -1288,6 +1435,7 @@ export default function App() {
             } flex-1 flex-col min-w-0 min-h-0 bg-[#0A0A0C]`}
             aria-label="Match center"
           >
+            <ErrorBoundary scope="panel" label="Match Center">
             <MatchCenter
               detail={matchDetail}
               loading={detailLoading}
@@ -1345,43 +1493,48 @@ export default function App() {
                 if (selectedMatch) void fetchMatchVideos(selectedMatch, false, true);
               }}
             />
+            </ErrorBoundary>
           </section>
         </main>
       )}
 
       {drawerClub && (
-        <ClubDrawer
-          profile={teamCache[`${drawerClub.league}:${drawerClub.teamId}`] || null}
-          loading={drawerLoading}
-          error={drawerError}
-          playerPhotos={playerPhotos}
-          unavailablePlayerKeys={unavailablePlayerKeys}
-          onSelectPlayer={handleSelectSquadPlayer}
-          onClose={() => {
-            if (!drawerPlayer) setDrawerClub(null);
-          }}
-          onRetry={() => void openClubDrawer(drawerClub.league, drawerClub.teamId)}
-        />
+        <Suspense fallback={null}>
+          <ClubDrawer
+            profile={teamCache[`${drawerClub.league}:${drawerClub.teamId}`] || null}
+            loading={drawerLoading}
+            error={drawerError}
+            playerPhotos={playerPhotos}
+            unavailablePlayerKeys={unavailablePlayerKeys}
+            onSelectPlayer={handleSelectSquadPlayer}
+            onClose={() => {
+              if (!drawerPlayer) setDrawerClub(null);
+            }}
+            onRetry={() => void openClubDrawer(drawerClub.league, drawerClub.teamId)}
+          />
+        </Suspense>
       )}
 
       {drawerPlayer && (
-        <PlayerDrawer
-          seed={drawerPlayer.seed}
-          profile={playerCache[`${drawerPlayer.league}:${drawerPlayer.seed.playerKey}`] || null}
-          loading={playerLoading}
-          error={playerError}
-          canSelectClub={Boolean(
-            (playerCache[`${drawerPlayer.league}:${drawerPlayer.seed.playerKey}`]?.teamId || drawerPlayer.seed.teamId) &&
-              !unavailableTeamIds.has(
-                playerCache[`${drawerPlayer.league}:${drawerPlayer.seed.playerKey}`]?.teamId ||
-                  drawerPlayer.seed.teamId ||
-                  ''
-              )
-          )}
-          onSelectClub={(teamId) => void openClubDrawer(drawerPlayer.league, teamId)}
-          onClose={() => setDrawerPlayer(null)}
-          onRetry={() => void openPlayerDrawer(drawerPlayer.league, drawerPlayer.seed)}
-        />
+        <Suspense fallback={null}>
+          <PlayerDrawer
+            seed={drawerPlayer.seed}
+            profile={playerCache[`${drawerPlayer.league}:${drawerPlayer.seed.playerKey}`] || null}
+            loading={playerLoading}
+            error={playerError}
+            canSelectClub={Boolean(
+              (playerCache[`${drawerPlayer.league}:${drawerPlayer.seed.playerKey}`]?.teamId || drawerPlayer.seed.teamId) &&
+                !unavailableTeamIds.has(
+                  playerCache[`${drawerPlayer.league}:${drawerPlayer.seed.playerKey}`]?.teamId ||
+                    drawerPlayer.seed.teamId ||
+                    ''
+                )
+            )}
+            onSelectClub={(teamId) => void openClubDrawer(drawerPlayer.league, teamId)}
+            onClose={() => setDrawerPlayer(null)}
+            onRetry={() => void openPlayerDrawer(drawerPlayer.league, drawerPlayer.seed)}
+          />
+        </Suspense>
       )}
 
       {/* Mobile Bottom Thumb Navigation (<= 15% viewport height cap: 60px / 844px = 7.1%) */}

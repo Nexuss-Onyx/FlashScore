@@ -71,6 +71,14 @@ export function LiveStreamView({
   const [activeStreamIdx, setActiveStreamIdx] = useState(0);
 
   const channelDetailCacheRef = useRef<Map<string, CricifyChannelDetail>>(new Map());
+  const resolveAbortRef = useRef<AbortController | null>(null);
+  const autoFailedOverRef = useRef<Set<number>>(new Set());
+
+  useEffect(() => {
+    return () => {
+      resolveAbortRef.current?.abort();
+    };
+  }, []);
 
   // Fetch Cricify directory on mount
   useEffect(() => {
@@ -116,6 +124,10 @@ export function LiveStreamView({
   }, [navMode, selectedVodCatId]);
 
   const resolveStreamItem = useCallback(async (item: CricifyStreamItem, title: string, subtitle: string) => {
+    resolveAbortRef.current?.abort();
+    const controller = new AbortController();
+    resolveAbortRef.current = controller;
+
     setCustomResolving(true);
     setCustomResolveError(null);
     setCustomStreamTitle(title);
@@ -125,6 +137,7 @@ export function LiveStreamView({
     try {
       const res = await fetch('/api/cricify/resolve', {
         method: 'POST',
+        signal: controller.signal,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           link: item.link,
@@ -139,34 +152,46 @@ export function LiveStreamView({
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const resolved: CricifyResolvedStream = await res.json();
+      if (resolveAbortRef.current !== controller) return;
       setCustomResolved(resolved);
-    } catch {
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return;
       setCustomResolved(null);
       setCustomResolveError('Could not load stream. Try another feed.');
     } finally {
-      setCustomResolving(false);
+      if (resolveAbortRef.current === controller) {
+        setCustomResolving(false);
+      }
     }
   }, []);
 
   const playCricifyChannel = useCallback(
     async (slug: string, title: string, subtitle: string, presetStreams?: CricifyStreamItem[]) => {
+      autoFailedOverRef.current.clear();
       let streams = presetStreams;
       if (!streams || streams.length === 0) {
         const cached = channelDetailCacheRef.current.get(slug);
         if (cached) {
           streams = cached.streamUrls;
         } else {
+          resolveAbortRef.current?.abort();
+          const controller = new AbortController();
+          resolveAbortRef.current = controller;
           setCustomResolving(true);
           setIsPlayingCustomStream(true);
           setCustomStreamTitle(title);
           setCustomStreamSubtitle(subtitle);
           try {
-            const res = await fetch(`/api/cricify/channel/${encodeURIComponent(slug)}`);
+            const res = await fetch(`/api/cricify/channel/${encodeURIComponent(slug)}`, {
+              signal: controller.signal,
+            });
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const detail: CricifyChannelDetail = await res.json();
+            if (resolveAbortRef.current !== controller) return;
             channelDetailCacheRef.current.set(slug, detail);
             streams = detail.streamUrls;
-          } catch {
+          } catch (err) {
+            if ((err as { name?: string })?.name === 'AbortError') return;
             setCustomResolving(false);
             setCustomResolveError(`Feeds for "${title}" could not be loaded.`);
             return;
@@ -350,6 +375,15 @@ export function LiveStreamView({
                     mediaKind={customResolved.mediaKind}
                     drm={customResolved.drm}
                     hasAlternateStream={streamList.length > 1}
+                    onPlaybackError={() => {
+                      if (streamList.length <= 1) return;
+                      if (autoFailedOverRef.current.size >= streamList.length - 1) return;
+                      autoFailedOverRef.current.add(activeStreamIdx);
+                      const nextIdx = (activeStreamIdx + 1) % streamList.length;
+                      if (autoFailedOverRef.current.has(nextIdx)) return;
+                      setActiveStreamIdx(nextIdx);
+                      void resolveStreamItem(streamList[nextIdx], customStreamTitle, customStreamSubtitle);
+                    }}
                     onTryAlternateStream={() => {
                       if (streamList.length <= 1) return;
                       const nextIdx = (activeStreamIdx + 1) % streamList.length;

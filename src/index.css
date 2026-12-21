@@ -92,7 +92,40 @@ body,
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .animate-live-dot {
+  .animate-live-dot,
+  .skeleton-shimmer {
     animation: none;
   }
 }
+
+@keyframes skeletonShimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.skeleton-shimmer {
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.04) 25%,
+    rgba(255, 255, 255, 0.09) 50%,
+    rgba(255, 255, 255, 0.04) 75%
+  );
+  background-size: 200% 100%;
+  animation: skeletonShimmer 1.4s ease-in-out infinite;
+}
+
+/* Eco profile for older HDD / integrated-GPU Linux desktops */
+html[data-perf="low"] * {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-perf="low"] .animate-live-dot,
+html[data-perf="low"] .skeleton-shimmer {
+  animation: none !important;
+}
+

@@ -3,6 +3,17 @@ import fs from 'fs';
 import path from 'path';
 import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
+import zlib from 'zlib';
+import {
+  isCompressibleContentType,
+} from './src/lib/perf.ts';
+import {
+  CircuitBreaker,
+  CircuitOpenError,
+  classifyHost,
+  HlsManifestCache,
+} from './src/lib/resilience.ts';
+import { DiskSnapshotCache } from './src/lib/diskCache.ts';
 import {
   ALL_NEWS_CLUBS,
   articleMatchesClub,
@@ -85,7 +96,18 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
+const isDesktop = process.env.FLASHSCORE_DESKTOP === '1';
+const HOST = process.env.HOST || (isDesktop ? '127.0.0.1' : '0.0.0.0');
 const isProd = process.env.NODE_ENV === 'production';
+const CUSTOM_DIST_DIR = process.env.FLASHSCORE_DIST_DIR || '';
+
+// Keep local server alive if an upstream feed returns unexpected malformed data
+process.on('uncaughtException', (err) => {
+  console.error('[server] uncaughtException (recovered):', err?.message || err);
+});
+process.on('unhandledRejection', (reason) => {
+  console.error('[server] unhandledRejection (recovered):', reason);
+});
 
 // Hardcoded upstream base URLs (no user-supplied URLs)
 const ESPN_SITE_BASE = 'https://site.api.espn.com/apis/site/v2/sports/soccer';
@@ -108,11 +130,15 @@ const WIKI_TIMEOUT_MS = 4500;
 interface CacheEntry<T> {
   data: T;
   expiresAt: number;
+  staleUntil: number;
   cachedAt: number;
 }
 
 const cache = new Map<string, CacheEntry<unknown>>();
 const inflight = new Map<string, Promise<unknown>>();
+const lastGoodLeagueScores = new Map<string, { matches: MatchListItem[]; savedAt: number }>();
+const MAX_CACHE_ENTRIES = isDesktop ? 400 : 200;
+const MAX_LAST_GOOD_ENTRIES = 64;
 // Remember ESPN eventId -> BBC event URN to avoid re-scanning fixtures on every poll
 const bbcUrnCache = new Map<string, { urn: string | null; checkedAt: number }>();
 // Long-lived player headshot cache (normalized name -> HTTPS portrait URL or '')
@@ -120,11 +146,101 @@ const photoCache = new Map<string, { url: string; cachedAt: number }>();
 const PHOTO_TTL_MS = 24 * 60 * 60_000;
 const PHOTO_MISS_TTL_MS = 10 * 60_000;
 
+// Native desktop resilience: per-host circuit breaker, HLS manifest micro-cache & HDD-friendly disk snapshot cache
+const upstreamBreaker = new CircuitBreaker({ failureThreshold: 4, cooldownMs: 12_000 });
+const hlsManifestCache = new HlsManifestCache(32, 1_200);
+const diskCache = new DiskSnapshotCache({
+  maxEntries: 96,
+  maxAgeMs: 6 * 60 * 60_000,
+  flushDelayMs: 4_000,
+  maxBytes: 2 * 1024 * 1024,
+});
+
+// Hydrate warm scores & standings immediately at boot before network replies
+const hydratedCount = diskCache.load();
+if (hydratedCount > 0) {
+  const nowTs = Date.now();
+  for (const [k, rec] of diskCache.entries()) {
+    if (k.startsWith('sb:') && Array.isArray(rec.data) && rec.data.length > 0) {
+      lastGoodLeagueScores.set(k, { matches: rec.data as MatchListItem[], savedAt: rec.savedAt });
+      cache.set(k, {
+        data: rec.data,
+        cachedAt: rec.savedAt,
+        expiresAt: nowTs - 1, // Trigger instant fresh background fetch while serving warm snapshot
+        staleUntil: rec.savedAt + 10 * 60_000,
+      });
+    } else if (k.startsWith('tbl:') && rec.data && typeof rec.data === 'object') {
+      cache.set(k, {
+        data: rec.data,
+        cachedAt: rec.savedAt,
+        expiresAt: rec.savedAt + 60_000,
+        staleUntil: rec.savedAt + 60 * 60_000,
+      });
+    }
+  }
+}
+
+function trimCacheIfNeeded() {
+  if (cache.size > MAX_CACHE_ENTRIES) {
+    const entries = Array.from(cache.entries()).sort((a, b) => a[1].cachedAt - b[1].cachedAt);
+    const toDelete = cache.size - MAX_CACHE_ENTRIES;
+    for (let i = 0; i < toDelete; i++) {
+      cache.delete(entries[i][0]);
+    }
+  }
+  if (lastGoodLeagueScores.size > MAX_LAST_GOOD_ENTRIES) {
+    const entries = Array.from(lastGoodLeagueScores.entries()).sort((a, b) => a[1].savedAt - b[1].savedAt);
+    const toDelete = lastGoodLeagueScores.size - MAX_LAST_GOOD_ENTRIES;
+    for (let i = 0; i < toDelete; i++) {
+      lastGoodLeagueScores.delete(entries[i][0]);
+    }
+  }
+}
+
+function acceptsGzip(acceptEncodingHeader: string | undefined): boolean {
+  return Boolean(acceptEncodingHeader && /\bgzip\b/i.test(acceptEncodingHeader));
+}
+
+function sendCompressedBuffer(
+  req: Request,
+  res: Response,
+  raw: Buffer,
+  contentType: string
+) {
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('Vary', 'Accept-Encoding');
+  if (raw.byteLength < 2048 || !isCompressibleContentType(contentType) || !acceptsGzip(req.headers['accept-encoding'])) {
+    res.setHeader('Content-Length', raw.byteLength);
+    res.end(raw);
+    return;
+  }
+  zlib.gzip(raw, { level: 1, memLevel: 4 }, (err, compressed) => {
+    if (err || compressed.byteLength >= raw.byteLength) {
+      res.setHeader('Content-Length', raw.byteLength);
+      res.end(raw);
+      return;
+    }
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Content-Length', compressed.byteLength);
+    res.end(compressed);
+  });
+}
+
+function sendCompressedJson(req: Request, res: Response, payload: unknown, status = 200) {
+  res.status(status);
+  const raw = Buffer.from(JSON.stringify(payload), 'utf8');
+  sendCompressedBuffer(req, res, raw, 'application/json; charset=utf-8');
+}
+
 async function fetchJsonWithTimeout(
   url: string,
   timeoutMs = UPSTREAM_TIMEOUT_MS,
   extraHeaders?: Record<string, string>
 ): Promise<any> {
+  const host = classifyHost(url);
+  if (!upstreamBreaker.canRequest(host)) {
+    throw new CircuitOpenError(host);
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -136,20 +252,33 @@ async function fetchJsonWithTimeout(
           ? 'FlashScoreFootballViewer/1.0 (https://github.com/flashscore-viewer; contact@flashscore-viewer.example)'
           : 'Mozilla/5.0 (compatible; FlashScore/1.0)',
         Accept: 'application/json',
-        'Cache-Control': 'no-cache',
         ...extraHeaders,
       },
     });
     if (!res.ok) {
+      if (res.status >= 500 || res.status === 429) {
+        upstreamBreaker.recordFailure(host, `HTTP ${res.status}`);
+      }
       throw new Error(`Upstream HTTP ${res.status}`);
     }
-    return await res.json();
+    const json = await res.json();
+    upstreamBreaker.recordSuccess(host);
+    return json;
+  } catch (err) {
+    if (!(err instanceof CircuitOpenError) && !String(err).includes('HTTP 4')) {
+      upstreamBreaker.recordFailure(host, err instanceof Error ? err.message : String(err));
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
   }
 }
 
 async function fetchTextWithTimeout(url: string, timeoutMs = UPSTREAM_TIMEOUT_MS): Promise<string> {
+  const host = classifyHost(url);
+  if (!upstreamBreaker.canRequest(host)) {
+    throw new CircuitOpenError(host);
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -158,13 +287,22 @@ async function fetchTextWithTimeout(url: string, timeoutMs = UPSTREAM_TIMEOUT_MS
       headers: {
         'User-Agent': 'Mozilla/5.0 (compatible; FlashScore/1.0)',
         Accept: 'application/xml, application/atom+xml, text/xml, */*',
-        'Cache-Control': 'no-cache',
       },
     });
     if (!res.ok) {
+      if (res.status >= 500 || res.status === 429) {
+        upstreamBreaker.recordFailure(host, `HTTP ${res.status}`);
+      }
       throw new Error(`Upstream HTTP ${res.status}`);
     }
-    return await res.text();
+    const text = await res.text();
+    upstreamBreaker.recordSuccess(host);
+    return text;
+  } catch (err) {
+    if (!(err instanceof CircuitOpenError) && !String(err).includes('HTTP 4')) {
+      upstreamBreaker.recordFailure(host, err instanceof Error ? err.message : String(err));
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
   }
@@ -174,23 +312,31 @@ async function cachedFetch<T>(
   key: string,
   ttlMs: number,
   loader: () => Promise<T>,
-  forceFresh = false
+  forceFresh = false,
+  swrMs?: number
 ): Promise<{ data: T; stale: boolean }> {
   const now = Date.now();
   const existing = cache.get(key) as CacheEntry<T> | undefined;
+  const effectiveSwrMs = swrMs ?? Math.max(ttlMs * 8, 180_000);
+
   if (!forceFresh && existing && now < existing.expiresAt) {
     return { data: existing.data, stale: false };
   }
 
-  let promise = inflight.get(key) as Promise<T> | undefined;
-  if (!promise || forceFresh) {
+  const startRefresh = (): Promise<T> => {
+    const active = inflight.get(key) as Promise<T> | undefined;
+    if (active) return active;
+
     const nextPromise = loader()
       .then((fresh) => {
+        const ts = Date.now();
         cache.set(key, {
           data: fresh,
-          cachedAt: Date.now(),
-          expiresAt: Date.now() + ttlMs,
+          cachedAt: ts,
+          expiresAt: ts + ttlMs,
+          staleUntil: ts + effectiveSwrMs,
         });
+        trimCacheIfNeeded();
         return fresh;
       })
       .finally(() => {
@@ -199,11 +345,19 @@ async function cachedFetch<T>(
         }
       });
     inflight.set(key, nextPromise);
-    promise = nextPromise;
+    return nextPromise;
+  };
+
+  // Stale-While-Revalidate: return warm data immediately while refreshing in the background
+  if (!forceFresh && existing && now < existing.staleUntil) {
+    void startRefresh().catch(() => {
+      // Keep serving existing cached data on transient refresh failure
+    });
+    return { data: existing.data, stale: true };
   }
 
   try {
-    const data = await promise;
+    const data = await startRefresh();
     return { data, stale: false };
   } catch (err) {
     if (existing) {
@@ -301,7 +455,8 @@ async function resolveBbcLineups(
       `bbc-lineup:${urn}`,
       1_000,
       () => fetchJsonWithTimeout(getBbcLineupsUrl(urn!), BBC_TIMEOUT_MS),
-      forceFresh
+      forceFresh,
+      30_000
     );
     const normalized = normalizeBbcLineups(res.data, detail.home, detail.away);
     if (normalized.home || normalized.away) {
@@ -319,18 +474,45 @@ async function fetchLeagueScores(
   forceFresh = false
 ): Promise<{ matches: MatchListItem[]; stale: boolean }> {
   const todayKey = formatDateKey(new Date());
-  const ttlMs = dateKey === todayKey ? 900 : 90_000;
+  const isToday = dateKey === todayKey;
+  const ttlMs = isToday ? 900 : 90_000;
+  const swrMs = isToday ? 30_000 : 300_000;
   const cacheKey = `sb:${league}:${dateKey}`;
-  const res = await cachedFetch<MatchListItem[]>(
-    cacheKey,
-    ttlMs,
-    async () => {
-      const raw = await fetchJsonWithTimeout(getLeagueScoreboardUrl(league, dateKey));
-      return normalizeScoreboard(raw, LEAGUE_MAP[league]);
-    },
-    forceFresh
-  );
-  return { matches: res.data, stale: res.stale };
+
+  try {
+    const res = await cachedFetch<MatchListItem[]>(
+      cacheKey,
+      ttlMs,
+      async () => {
+        const raw = await fetchJsonWithTimeout(getLeagueScoreboardUrl(league, dateKey));
+        const normalized = normalizeScoreboard(raw, LEAGUE_MAP[league]);
+        if (normalized.length > 0) {
+          const ts = Date.now();
+          lastGoodLeagueScores.set(cacheKey, { matches: normalized, savedAt: ts });
+          diskCache.set(cacheKey, normalized, ts);
+          trimCacheIfNeeded();
+        }
+        return normalized;
+      },
+      forceFresh,
+      swrMs
+    );
+
+    if (res.data.length > 0) {
+      return { matches: res.data, stale: res.stale };
+    }
+    const backup = lastGoodLeagueScores.get(cacheKey);
+    if (backup && Date.now() - backup.savedAt < 10 * 60_000) {
+      return { matches: backup.matches, stale: true };
+    }
+    return { matches: res.data, stale: res.stale };
+  } catch (err) {
+    const backup = lastGoodLeagueScores.get(cacheKey);
+    if (backup && Date.now() - backup.savedAt < 10 * 60_000) {
+      return { matches: backup.matches, stale: true };
+    }
+    throw err;
+  }
 }
 
 async function fetchMatchDetail(
@@ -402,7 +584,9 @@ async function fetchLeagueStandings(league: LeagueSlug): Promise<{ standings: St
   const cacheKey = `tbl:${league}`;
   const res = await cachedFetch<StandingsResponse>(cacheKey, 180_000, async () => {
     const raw = await fetchJsonWithTimeout(getStandingsUrl(league));
-    return normalizeStandings(raw, LEAGUE_MAP[league]);
+    const normalized = normalizeStandings(raw, LEAGUE_MAP[league]);
+    diskCache.set(cacheKey, normalized);
+    return normalized;
   });
   return { standings: { ...res.data, stale: res.stale }, stale: res.stale };
 }
@@ -634,9 +818,12 @@ async function fetchTeamProfile(league: LeagueSlug, teamId: string): Promise<Tea
       }
     }
 
-    // Attach cached/fresh player headshots to squad members
+    // Attach cached/fresh player headshots to squad members with a tight budget so club drawers stay fast
     if (profile.squad.length > 0) {
-      const photos = await fetchBatchedPlayerPhotos(profile.squad.slice(0, 40).map((p) => p.name));
+      const photos = await Promise.race([
+        fetchBatchedPlayerPhotos(profile.squad.slice(0, 40).map((p) => p.name)),
+        new Promise<Record<string, string>>((resolve) => setTimeout(() => resolve({}), 1500)),
+      ]);
       for (const p of profile.squad) {
         if (photos[p.name]) p.headshot = photos[p.name];
       }
@@ -788,21 +975,30 @@ async function fetchPlayerProfile(
   return res.data;
 }
 
-// Keep lightweight periodic eviction for old cache keys
+// Periodic eviction tuned for long-running local Linux desktop sessions
 setInterval(() => {
-  const cutoff = Date.now() - 30 * 60_000;
+  const cutoff = Date.now() - 15 * 60_000;
   for (const [key, entry] of cache.entries()) {
     if (entry.cachedAt < cutoff) {
       cache.delete(key);
     }
   }
-  const urnCutoff = Date.now() - 6 * 60 * 60_000;
+  const backupCutoff = Date.now() - 60 * 60_000;
+  for (const [key, entry] of lastGoodLeagueScores.entries()) {
+    if (entry.savedAt < backupCutoff) {
+      lastGoodLeagueScores.delete(key);
+    }
+  }
+  const urnCutoff = Date.now() - 2 * 60 * 60_000;
   for (const [key, entry] of bbcUrnCache.entries()) {
     if (entry.checkedAt < urnCutoff) {
       bbcUrnCache.delete(key);
     }
   }
-}, 5 * 60_000).unref();
+  if (photoCache.size > (isDesktop ? 2000 : 500)) {
+    photoCache.clear();
+  }
+}, 60_000).unref();
 
 // Adaptive SSE Subscriber registry per match (single shared fast poll per active match)
 interface MatchStreamChannel {
@@ -879,7 +1075,30 @@ async function startServer() {
   app.use(express.json({ limit: '64kb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, time: new Date().toISOString() });
+    const mem = process.memoryUsage();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      time: new Date().toISOString(),
+      uptimeSec: Math.round(process.uptime()),
+      memoryMb: Math.round((mem.rss / 1024 / 1024) * 10) / 10,
+      cacheEntries: cache.size,
+      diskCacheEntries: diskCache.size,
+      hlsManifestCacheEntries: hlsManifestCache.size,
+      desktop: isDesktop,
+      circuits: upstreamBreaker.getSnapshot(),
+    });
+  });
+
+  app.post('/api/admin/cache/clear', (_req: Request, res: Response) => {
+    cache.clear();
+    lastGoodLeagueScores.clear();
+    hlsManifestCache.clear();
+    bbcUrnCache.clear();
+    photoCache.clear();
+    upstreamBreaker.reset();
+    diskCache.clear();
+    res.json({ ok: true });
   });
 
   app.get('/api/leagues', (_req: Request, res: Response) => {
@@ -908,9 +1127,17 @@ async function startServer() {
       return;
     }
 
-    const results = await Promise.allSettled(
+    let results = await Promise.allSettled(
       targetLeagues.map((slug) => fetchLeagueScores(slug, dateKey, forceFresh))
     );
+
+    const hasAnySuccess = results.some((r) => r.status === 'fulfilled');
+    if (!hasAnySuccess) {
+      await new Promise((r) => setTimeout(r, 300));
+      results = await Promise.allSettled(
+        targetLeagues.map((slug) => fetchLeagueScores(slug, dateKey, true))
+      );
+    }
 
     const matches: MatchListItem[] = [];
     const leaguesWithErrors: string[] = [];
@@ -945,8 +1172,15 @@ async function startServer() {
       leaguesWithErrors: leaguesWithErrors.length > 0 ? leaguesWithErrors : undefined,
     };
 
-    res.setHeader('Cache-Control', 'no-store');
-    res.json(payload);
+    const isToday = dateKey === formatDateKey(new Date());
+    if (leaguesWithErrors.length === targetLeagues.length && matches.length === 0) {
+      res.setHeader('Cache-Control', 'no-store');
+    } else if (isToday) {
+      res.setHeader('Cache-Control', 'public, max-age=5, stale-while-revalidate=30');
+    } else {
+      res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+    }
+    sendCompressedJson(req, res, payload);
   });
 
   app.get('/api/match/:league/:eventId', async (req: Request, res: Response) => {
@@ -965,8 +1199,13 @@ async function startServer() {
 
     try {
       const { detail } = await fetchMatchDetail(league, eventId, forceFresh);
-      res.setHeader('Cache-Control', 'no-store');
-      res.json(detail);
+      res.setHeader(
+        'Cache-Control',
+        detail.state === 'post'
+          ? 'public, max-age=120, stale-while-revalidate=600'
+          : 'public, max-age=3, stale-while-revalidate=20'
+      );
+      sendCompressedJson(req, res, detail);
     } catch {
       res.status(502).json({ error: 'Unable to load match data right now. Please try again.' });
     }
@@ -1347,8 +1586,13 @@ async function startServer() {
         cricify: cricifyData.context,
         updatedAt: new Date().toISOString(),
       };
-      res.setHeader('Cache-Control', 'no-store');
-      res.json(payload);
+      res.setHeader(
+        'Cache-Control',
+        detail.state === 'post'
+          ? 'public, max-age=60, stale-while-revalidate=300'
+          : 'public, max-age=10, stale-while-revalidate=60'
+      );
+      sendCompressedJson(req, res, payload);
     } catch {
       res.status(502).json({ error: 'Unable to load match videos right now.' });
     }
@@ -1363,7 +1607,8 @@ async function startServer() {
 
     try {
       const { standings } = await fetchLeagueStandings(league);
-      res.json(standings);
+      res.setHeader('Cache-Control', 'public, max-age=120, stale-while-revalidate=300');
+      sendCompressedJson(req, res, standings);
     } catch {
       res.status(502).json({ error: 'Unable to load league standings right now.' });
     }
@@ -1387,7 +1632,8 @@ async function startServer() {
         res.status(404).json({ error: 'Club profile unavailable.', available: false });
         return;
       }
-      res.json(profile);
+      res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=900');
+      sendCompressedJson(req, res, profile);
     } catch {
       res.status(404).json({ error: 'Club profile unavailable.', available: false });
     }
@@ -1433,7 +1679,8 @@ async function startServer() {
         res.status(404).json({ error: 'Player profile unavailable.', available: false });
         return;
       }
-      res.json(profile);
+      res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=900');
+      sendCompressedJson(req, res, profile);
     } catch {
       res.status(404).json({ error: 'Player profile unavailable.', available: false });
     }
@@ -1448,7 +1695,6 @@ async function startServer() {
         headers: {
           'User-Agent': 'Mozilla/5.0 (compatible; FlashScore/1.0)',
           Accept: 'application/rss+xml, application/xml, text/xml',
-          'Cache-Control': 'no-cache',
         },
       });
       if (!r.ok) return [];
@@ -1581,7 +1827,8 @@ async function startServer() {
         forceFresh
       );
 
-      res.json({ ...data, stale: stale || undefined });
+      res.setHeader('Cache-Control', 'public, max-age=30, stale-while-revalidate=120');
+      sendCompressedJson(req, res, { ...data, stale: stale || undefined });
     } catch {
       res.status(502).json({ error: 'Unable to load news categories right now.' });
     }
@@ -1636,7 +1883,8 @@ async function startServer() {
           },
           forceFresh
         );
-        res.json({
+        res.setHeader('Cache-Control', 'public, max-age=25, stale-while-revalidate=120');
+        sendCompressedJson(req, res, {
           ...data,
           articles: data.articles.slice(0, limit),
           total: data.articles.length,
@@ -1710,7 +1958,8 @@ async function startServer() {
         forceFresh
       );
 
-      res.json({
+      res.setHeader('Cache-Control', 'public, max-age=25, stale-while-revalidate=120');
+      sendCompressedJson(req, res, {
         ...data,
         articles: data.articles.slice(0, limit),
         total: data.articles.length,
@@ -1740,8 +1989,29 @@ async function startServer() {
       return;
     }
 
+    // Serve hot live manifests straight from short-lived micro-cache for snappy channel zapping
+    const cachedManifest = hlsManifestCache.get(target);
+    if (cachedManifest && !req.headers.range) {
+      res.status(200);
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.send(cachedManifest);
+      return;
+    }
+
     const controller = new AbortController();
+    let activeNodeStream: Readable | null = null;
+    let clientClosed = false;
     const timer = setTimeout(() => controller.abort(), 8_000);
+    const onClientClose = () => {
+      if (res.writableEnded) return;
+      clientClosed = true;
+      clearTimeout(timer);
+      controller.abort();
+      activeNodeStream?.destroy();
+    };
+    req.on('close', onClientClose);
     try {
       const upstreamHeaders: Record<string, string> = {
         'User-Agent': 'Mozilla/5.0 (compatible; FlashScore/1.0)',
@@ -1779,7 +2049,9 @@ async function startServer() {
       if (isPlaylist) {
         const text = await upstream.text();
         clearTimeout(timer);
+        req.off('close', onClientClose);
         const rewritten = rewriteHlsManifest(text, resolvedUrl, '/api/hls?url=');
+        hlsManifestCache.set(target, rewritten);
         res.status(200);
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
         res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
@@ -1799,25 +2071,28 @@ async function startServer() {
 
       if (!upstream.body) {
         clearTimeout(timer);
+        req.off('close', onClientClose);
         res.end();
         return;
       }
 
       const nodeStream = Readable.fromWeb(upstream.body as any);
-      req.on('close', () => {
+      activeNodeStream = nodeStream;
+      nodeStream.on('end', () => {
         clearTimeout(timer);
-        nodeStream.destroy();
+        req.off('close', onClientClose);
       });
-      nodeStream.on('end', () => clearTimeout(timer));
       nodeStream.on('error', () => {
         clearTimeout(timer);
+        req.off('close', onClientClose);
         if (!res.headersSent) res.status(502).end();
         else res.end();
       });
       nodeStream.pipe(res);
     } catch {
       clearTimeout(timer);
-      if (!res.headersSent) {
+      req.off('close', onClientClose);
+      if (!clientClosed && !res.headersSent) {
         res.status(502).json({ error: 'Stream segment unavailable.' });
       }
     }
@@ -1889,18 +2164,107 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
+    const distDir = CUSTOM_DIST_DIR
+      ? path.resolve(CUSTOM_DIST_DIR)
+      : path.resolve(__dirname, 'dist');
     if (fs.existsSync(distDir)) {
-      app.use(express.static(distDir));
-      app.get('*', (_req, res) => {
-        res.sendFile(path.join(distDir, 'index.html'));
+      const mimeByExt: Record<string, string> = {
+        '.js': 'application/javascript; charset=utf-8',
+        '.mjs': 'application/javascript; charset=utf-8',
+        '.css': 'text/css; charset=utf-8',
+        '.html': 'text/html; charset=utf-8',
+        '.svg': 'image/svg+xml',
+      };
+
+      // Serve pre-compressed .gz sibling files straight from disk (zero runtime zlib memory overhead on Wasm/EdgeJS)
+      app.use((req, res, next) => {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          next();
+          return;
+        }
+        if (req.path.startsWith('/api/') || !acceptsGzip(req.headers['accept-encoding'])) {
+          next();
+          return;
+        }
+        const ext = path.extname(req.path).toLowerCase();
+        const ct = mimeByExt[ext];
+        if (!ct) {
+          next();
+          return;
+        }
+        const safeRel = path.normalize(req.path).replace(/^(\.\.(\/|\\|$))+/, '').replace(/^[/\\]+/, '');
+        const gzPath = path.resolve(distDir, `${safeRel}.gz`);
+        if (!gzPath.startsWith(distDir) || !fs.existsSync(gzPath)) {
+          next();
+          return;
+        }
+        const isHashedAsset = req.path.startsWith('/assets/');
+        res.setHeader('Content-Type', ct);
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Vary', 'Accept-Encoding');
+        res.setHeader(
+          'Cache-Control',
+          isHashedAsset ? 'public, max-age=31536000, immutable' : 'no-cache'
+        );
+        res.sendFile(gzPath);
+      });
+
+      app.use(
+        express.static(distDir, {
+          maxAge: '1y',
+          immutable: true,
+          index: false,
+        })
+      );
+
+      const indexPath = path.join(distDir, 'index.html');
+      const indexGzPath = path.join(distDir, 'index.html.gz');
+      app.get('*', (req, res) => {
+        res.setHeader('Cache-Control', 'no-cache');
+        if (acceptsGzip(req.headers['accept-encoding']) && fs.existsSync(indexGzPath)) {
+          res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          res.setHeader('Content-Encoding', 'gzip');
+          res.setHeader('Vary', 'Accept-Encoding');
+          res.sendFile(indexGzPath);
+          return;
+        }
+        res.sendFile(indexPath);
       });
     }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`FlashScore server listening on http://localhost:${PORT}`);
+  // Global Express error handler so malformed requests never crash the local desktop backend
+  app.use((err: Error, _req: Request, res: Response, _next: express.NextFunction) => {
+    console.error('[server] route error:', err?.message || err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Internal server error' });
+    }
   });
+
+  const server = app.listen(PORT, HOST, () => {
+    console.log(`FlashScore server listening on http://${HOST}:${PORT}`);
+    // Non-blocking scoreboard warm-up (shares single-flight promise with first incoming request)
+    const todayKey = formatDateKey(new Date());
+    void Promise.allSettled(LEAGUES.map((l) => fetchLeagueScores(l.slug, todayKey, false)));
+  });
+
+  const shutdown = () => {
+    diskCache.flushNow();
+    for (const ch of streamChannels.values()) {
+      if (ch.timer) clearTimeout(ch.timer);
+      for (const client of ch.clients) {
+        try {
+          client.end();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2_000).unref();
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 }
 
 startServer().catch((err) => {

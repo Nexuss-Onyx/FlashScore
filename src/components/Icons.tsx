@@ -185,6 +185,7 @@ export function TeamBadge({ src, name, size = 'md', className = '' }: TeamBadgeP
       onError={() => setFailedSrc(src)}
       className={`object-contain shrink-0 select-none ${sz} ${className}`}
       loading="lazy"
+      decoding="async"
     />
   );
 }
@@ -252,6 +253,7 @@ export function PlayerAvatar({
       referrerPolicy="no-referrer"
       onError={() => setFailedSrc(src)}
       loading="lazy"
+      decoding="async"
       className={`rounded-full object-cover object-top shrink-0 select-none ${sz} ${imgRing} ${className}`}
     />
   );

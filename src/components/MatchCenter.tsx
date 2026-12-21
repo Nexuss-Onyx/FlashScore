@@ -1,3 +1,4 @@
+import { lazy, Suspense } from 'react';
 import {
   ArrowLeft,
   BarChart3,
@@ -35,11 +36,27 @@ import { FormAndH2H } from './FormAndH2H';
 import { BallGlyph, TeamBadge } from './Icons';
 import { MatchLiveTab } from './MatchLiveTab';
 import { MatchStatsPanel } from './MatchStatsPanel';
-import { MatchVideosPanel } from './MatchVideosPanel';
 import { PreMatchPreview } from './PreMatchPreview';
 import { SquadsComparison } from './SquadsComparison';
-import { StandingsTable } from './StandingsTable';
-import { TacticalPitch } from './TacticalPitch';
+
+const MatchVideosPanel = lazy(() =>
+  import('./MatchVideosPanel').then((m) => ({ default: m.MatchVideosPanel }))
+);
+const StandingsTable = lazy(() =>
+  import('./StandingsTable').then((m) => ({ default: m.StandingsTable }))
+);
+const TacticalPitch = lazy(() =>
+  import('./TacticalPitch').then((m) => ({ default: m.TacticalPitch }))
+);
+
+function TabFallback() {
+  return (
+    <div className="space-y-3 py-2" aria-label="Loading section">
+      <div className="h-32 rounded-xl skeleton-shimmer" />
+      <div className="h-24 rounded-xl skeleton-shimmer" />
+    </div>
+  );
+}
 
 export type { MatchTab };
 
@@ -479,24 +496,28 @@ export function MatchCenter({
           {effectiveTab === 'live' && <MatchLiveTab detail={detail} />}
 
           {effectiveTab === 'videos' && (
-            <MatchVideosPanel
-              detail={detail}
-              videos={matchVideos.length > 0 ? matchVideos : detail.videos || []}
-              goalHighlights={matchGoalHighlights}
-              cricifyContext={matchCricifyContext}
-              loading={matchVideosLoading}
-              onRefresh={onRefreshVideos || onRefresh}
-            />
+            <Suspense fallback={<TabFallback />}>
+              <MatchVideosPanel
+                detail={detail}
+                videos={matchVideos.length > 0 ? matchVideos : detail.videos || []}
+                goalHighlights={matchGoalHighlights}
+                cricifyContext={matchCricifyContext}
+                loading={matchVideosLoading}
+                onRefresh={onRefreshVideos || onRefresh}
+              />
+            </Suspense>
           )}
 
           {effectiveTab === 'lineups' && (
-            <TacticalPitch
-              home={detail.rosters.home}
-              away={detail.rosters.away}
-              playerPhotos={playerPhotos}
-              unavailablePlayerKeys={unavailablePlayerKeys}
-              onSelectPlayer={onSelectMatchPlayer}
-            />
+            <Suspense fallback={<TabFallback />}>
+              <TacticalPitch
+                home={detail.rosters.home}
+                away={detail.rosters.away}
+                playerPhotos={playerPhotos}
+                unavailablePlayerKeys={unavailablePlayerKeys}
+                onSelectPlayer={onSelectMatchPlayer}
+              />
+            </Suspense>
           )}
 
           {effectiveTab === 'squads' && (
@@ -519,16 +540,18 @@ export function MatchCenter({
           )}
 
           {effectiveTab === 'table' && (
-            <StandingsTable
-              standings={standings}
-              loading={standingsLoading}
-              error={standingsError}
-              highlightTeamIds={[detail.home.id, detail.away.id]}
-              unavailableTeamIds={unavailableTeamIds}
-              compact
-              onRetry={onRetryStandings}
-              onSelectTeam={onSelectClub}
-            />
+            <Suspense fallback={<TabFallback />}>
+              <StandingsTable
+                standings={standings}
+                loading={standingsLoading}
+                error={standingsError}
+                highlightTeamIds={[detail.home.id, detail.away.id]}
+                unavailableTeamIds={unavailableTeamIds}
+                compact
+                onRetry={onRetryStandings}
+                onSelectTeam={onSelectClub}
+              />
+            </Suspense>
           )}
 
           {(effectiveTab === 'form' || effectiveTab === 'h2h') && (

@@ -1,0 +1,26 @@
+[package]
+name = "flashscore-desktop"
+version = "1.0.0"
+description = "Crash-tolerant Linux desktop app for live football scores, commentary, lineups & low-latency TV streaming."
+edition = "2021"
+
+[lib]
+name = "flashscore_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-single-instance = "2"
+tauri-plugin-window-state = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true
