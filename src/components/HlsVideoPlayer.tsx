@@ -12,7 +12,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { isTauriRuntime, openStreamInExternalPlayer } from '../lib/desktop';
+import { isDesktopTauri, openStreamInExternalPlayer } from '../lib/desktop';
 import { resolveManualQualityLevel } from '../lib/football';
 import type { MatchVideoDrmConfig } from '../lib/types';
 
@@ -187,7 +187,7 @@ export function HlsVideoPlayer({
   const isEcoMode =
     typeof document !== 'undefined' &&
     document.documentElement.getAttribute('data-perf') === 'low';
-  const showExternalPlayer = isTauriRuntime();
+  const showExternalPlayer = isDesktopTauri();
 
   useEffect(() => {
     const onFsChange = () => {

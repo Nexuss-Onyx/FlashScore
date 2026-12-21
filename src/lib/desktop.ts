@@ -16,6 +16,12 @@ export interface DesktopServerStatus {
 
 const PERF_MODE_KEY = 'flashscore_perf_mode_v1';
 
+export function isAndroidApp(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (window.__FLASHSCORE_NATIVE_BRIDGE__?.token) return true;
+  return isTauriRuntime() && /android/i.test(navigator.userAgent || '');
+}
+
 export function isTauriRuntime(): boolean {
   if (typeof window === 'undefined') return false;
   return Boolean(
@@ -24,13 +30,17 @@ export function isTauriRuntime(): boolean {
   );
 }
 
+export function isDesktopTauri(): boolean {
+  return isTauriRuntime() && !isAndroidApp();
+}
+
 async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   const mod = await import('@tauri-apps/api/core');
   return mod.invoke<T>(cmd, args);
 }
 
 export async function getDesktopServerStatus(): Promise<DesktopServerStatus | null> {
-  if (!isTauriRuntime()) return null;
+  if (!isDesktopTauri()) return null;
   try {
     return await tauriInvoke<DesktopServerStatus>('get_server_status');
   } catch {
@@ -39,13 +49,17 @@ export async function getDesktopServerStatus(): Promise<DesktopServerStatus | nu
 }
 
 export async function restartDesktopServer(): Promise<DesktopServerStatus | null> {
-  if (!isTauriRuntime()) return null;
+  if (!isDesktopTauri()) return null;
   return tauriInvoke<DesktopServerStatus>('restart_local_server');
 }
 
 export async function clearAllCaches(): Promise<boolean> {
   try {
-    if (isTauriRuntime()) {
+    if (isAndroidApp()) {
+      const res = await fetch('/api/admin/cache/clear', { method: 'POST' });
+      return res.ok;
+    }
+    if (isDesktopTauri()) {
       await tauriInvoke('clear_desktop_cache');
       return true;
     }
@@ -57,7 +71,7 @@ export async function clearAllCaches(): Promise<boolean> {
 }
 
 export async function setDesktopAlwaysOnTop(enabled: boolean): Promise<boolean> {
-  if (!isTauriRuntime()) return false;
+  if (!isDesktopTauri()) return false;
   try {
     await tauriInvoke('set_always_on_top', { enabled });
     return true;
@@ -70,7 +84,7 @@ export async function openStreamInExternalPlayer(
   url: string,
   title?: string
 ): Promise<{ ok: boolean; player?: string; error?: string }> {
-  if (!isTauriRuntime()) {
+  if (!isDesktopTauri()) {
     return { ok: false, error: 'External player launch is available in the Linux desktop app.' };
   }
   try {

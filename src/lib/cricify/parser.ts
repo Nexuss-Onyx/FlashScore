@@ -1,4 +1,17 @@
-import zlib from 'node:zlib';
+import { gunzipSync, unzlibSync } from 'fflate';
+import {
+  asciiDecode,
+  asciiEncode,
+  bytesEqual,
+  bytesToBase64,
+  bytesToBase64UrlNoPad,
+  concatBytes,
+  hexToBytes,
+  indexOfBytes,
+  readUint32BE,
+  readUint32LE,
+  utf8Encode,
+} from './bytes.ts';
 import {
   CRICIFY_PLAYLIST_PREFIX,
   decryptLegacyPlaylistBlob,
@@ -121,11 +134,7 @@ export function hexToBase64UrlNoPad(hex: string): string {
   if (clean.length === 0 || clean.length % 2 !== 0) {
     throw new Error('Invalid hex string for ClearKey conversion.');
   }
-  return Buffer.from(clean, 'hex')
-    .toString('base64')
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/g, '');
+  return bytesToBase64UrlNoPad(hexToBytes(clean));
 }
 
 export function formatClearKeyJwk(license: string): {
@@ -175,7 +184,7 @@ export function formatClearKeyJwk(license: string): {
     type: 'temporary',
   };
   const jwkJson = JSON.stringify(jwk);
-  const licenseDataUri = `data:application/json;base64,${Buffer.from(jwkJson, 'utf8').toString('base64')}`;
+  const licenseDataUri = `data:application/json;base64,${bytesToBase64(utf8Encode(jwkJson))}`;
   return { jwkJson, licenseDataUri, keys };
 }
 
@@ -544,32 +553,32 @@ export function parsePlaylist(
 
 // --- Lin0 disguised media unpacker ---
 
-const TAG_TIKTIK = Buffer.from('TIKTIK', 'ascii');
-const TAG_TIKTIK_PX = Buffer.from('TIKTIKPX', 'ascii');
-const TAG_TIKTIK_TSGZ = Buffer.from('TIKTIKTSGZ', 'ascii');
-const TAG_TIKTIK_RAW = Buffer.from('TIKTIKRAW', 'ascii');
-const TAG_PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-const TAG_RIFF = Buffer.from('RIFF', 'ascii');
-const TAG_WEBP = Buffer.from('WEBP', 'ascii');
-const TAG_EXIF = Buffer.from('EXIF', 'ascii');
+const TAG_TIKTIK = asciiEncode('TIKTIK');
+const TAG_TIKTIK_PX = asciiEncode('TIKTIKPX');
+const TAG_TIKTIK_TSGZ = asciiEncode('TIKTIKTSGZ');
+const TAG_TIKTIK_RAW = asciiEncode('TIKTIKRAW');
+const TAG_PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const TAG_RIFF = asciiEncode('RIFF');
+const TAG_WEBP = asciiEncode('WEBP');
+const TAG_EXIF = asciiEncode('EXIF');
 
-export function isValidMpegTsAt(buf: Buffer, offset: number): boolean {
+export function isValidMpegTsAt(buf: Uint8Array, offset: number): boolean {
   if (offset < 0 || offset > buf.length - 188) return false;
   if (buf[offset] !== 0x47) return false;
   if (offset + 188 < buf.length && buf[offset + 188] !== 0x47) return false;
   return true;
 }
 
-function isWebpContainer(buf: Buffer): boolean {
+function isWebpContainer(buf: Uint8Array): boolean {
   return (
     buf.length >= 12 &&
-    buf.subarray(0, 4).equals(TAG_RIFF) &&
-    buf.subarray(8, 12).equals(TAG_WEBP)
+    bytesEqual(buf.subarray(0, 4), TAG_RIFF) &&
+    bytesEqual(buf.subarray(8, 12), TAG_WEBP)
   );
 }
 
-function isPngContainer(buf: Buffer): boolean {
-  return buf.length >= 8 && buf.subarray(0, 8).equals(TAG_PNG);
+function isPngContainer(buf: Uint8Array): boolean {
+  return buf.length >= 8 && bytesEqual(buf.subarray(0, 8), TAG_PNG);
 }
 
 function paethPredictor(a: number, b: number, c: number): number {
@@ -582,24 +591,24 @@ function paethPredictor(a: number, b: number, c: number): number {
   return c;
 }
 
-function extractPayloadFromPngChunks(buf: Buffer): Buffer | null {
+function extractPayloadFromPngChunks(buf: Uint8Array): Uint8Array | null {
   let width = 0;
   let height = 0;
   let bitDepth = 0;
   let colorType = 0;
-  const idatChunks: Buffer[] = [];
+  const idatChunks: Uint8Array[] = [];
 
   let pos = 8;
   while (pos + 12 <= buf.length) {
-    const len = buf.readUInt32BE(pos);
-    const type = buf.subarray(pos + 4, pos + 8).toString('ascii');
+    const len = readUint32BE(buf, pos);
+    const type = asciiDecode(buf.subarray(pos + 4, pos + 8));
     const dataStart = pos + 8;
     const dataEnd = dataStart + len;
     if (dataEnd + 4 > buf.length) break;
 
     if (type === 'IHDR' && len >= 13) {
-      width = buf.readUInt32BE(dataStart);
-      height = buf.readUInt32BE(dataStart + 4);
+      width = readUint32BE(buf, dataStart);
+      height = readUint32BE(buf, dataStart + 4);
       bitDepth = buf[dataStart + 8];
       colorType = buf[dataStart + 9];
     } else if (type === 'IDAT') {
@@ -623,25 +632,25 @@ function extractPayloadFromPngChunks(buf: Buffer): Buffer | null {
 
   const bpp = colorType === 6 ? 4 : 3;
   const stride = width * bpp;
-  let raw: Buffer;
+  const maxOut = (stride + 1) * height + 1024;
+  let raw: Uint8Array;
   try {
-    raw = zlib.inflateSync(Buffer.concat(idatChunks), {
-      maxOutputLength: (stride + 1) * height + 1024,
-    });
+    raw = unzlibSync(concatBytes(...idatChunks));
+    if (raw.length > maxOut) return null;
   } catch {
     return null;
   }
 
   if (raw.length < (stride + 1) * height) return null;
 
-  const rgbBytes = Buffer.allocUnsafe(width * height * 3);
-  let prevRow = Buffer.alloc(stride);
+  const rgbBytes = new Uint8Array(width * height * 3);
+  let prevRow = new Uint8Array(stride);
   let outPos = 0;
 
   for (let y = 0; y < height; y++) {
     const rowStart = y * (stride + 1);
     const filter = raw[rowStart];
-    const row = Buffer.allocUnsafe(stride);
+    const row = new Uint8Array(stride);
 
     for (let x = 0; x < stride; x++) {
       const val = raw[rowStart + 1 + x];
@@ -668,12 +677,12 @@ function extractPayloadFromPngChunks(buf: Buffer): Buffer | null {
 
   if (
     rgbBytes.length < TAG_TIKTIK_RAW.length + 4 ||
-    !rgbBytes.subarray(0, TAG_TIKTIK_RAW.length).equals(TAG_TIKTIK_RAW)
+    !bytesEqual(rgbBytes.subarray(0, TAG_TIKTIK_RAW.length), TAG_TIKTIK_RAW)
   ) {
     return null;
   }
 
-  const payloadLen = rgbBytes.readUInt32BE(TAG_TIKTIK_RAW.length);
+  const payloadLen = readUint32BE(rgbBytes, TAG_TIKTIK_RAW.length);
   const payloadStart = TAG_TIKTIK_RAW.length + 4;
   if (payloadLen <= 0 || payloadStart + payloadLen > rgbBytes.length) {
     return null;
@@ -682,10 +691,17 @@ function extractPayloadFromPngChunks(buf: Buffer): Buffer | null {
   return rgbBytes.subarray(payloadStart, payloadStart + payloadLen);
 }
 
-export function stripDecoyMediaHeader(buf: Buffer): Buffer {
-  if (!Buffer.isBuffer(buf) || buf.length < 10) return buf;
+function asInputView(input: Uint8Array, out: Uint8Array): Uint8Array {
+  if (typeof Buffer !== 'undefined' && Buffer.isBuffer(input) && !Buffer.isBuffer(out)) {
+    return Buffer.from(out.buffer, out.byteOffset, out.byteLength);
+  }
+  return out;
+}
 
-  const hasTikTikPx = buf.indexOf(TAG_TIKTIK_PX, 0) !== -1 && buf.subarray(0, Math.min(4096, buf.length)).includes(TAG_TIKTIK_PX);
+export function stripDecoyMediaHeader<T extends Uint8Array>(buf: T): T | Uint8Array {
+  if (!(buf instanceof Uint8Array) || buf.length < 10) return buf;
+
+  const hasTikTikPx = indexOfBytes(buf, TAG_TIKTIK_PX, 0, Math.min(4096, buf.length)) !== -1;
   const webp = isWebpContainer(buf);
   const png = isPngContainer(buf);
 
@@ -698,11 +714,11 @@ export function stripDecoyMediaHeader(buf: Buffer): Buffer {
     let pos = 12;
     while (pos <= buf.length - 8) {
       const chunkTag = buf.subarray(pos, pos + 4);
-      const chunkLen = buf.readUInt32LE(pos + 4);
+      const chunkLen = readUint32LE(buf, pos + 4);
       const dataStart = pos + 8;
       if (chunkLen > buf.length - dataStart) break;
-      if (chunkTag.equals(TAG_EXIF) && chunkLen > 188 && isValidMpegTsAt(buf, dataStart)) {
-        return buf.subarray(dataStart, dataStart + chunkLen);
+      if (bytesEqual(chunkTag, TAG_EXIF) && chunkLen > 188 && isValidMpegTsAt(buf, dataStart)) {
+        return asInputView(buf, buf.subarray(dataStart, dataStart + chunkLen));
       }
       pos = dataStart + chunkLen + (chunkLen & 1);
     }
@@ -710,39 +726,37 @@ export function stripDecoyMediaHeader(buf: Buffer): Buffer {
 
   // 2. PNG with TIKTIKPX or TIKTIKRAW steganography
   if (png) {
-    const pxIdx = buf.indexOf(TAG_TIKTIK_PX);
+    const pxIdx = indexOfBytes(buf, TAG_TIKTIK_PX);
     if (pxIdx >= 0) {
       const afterPx = pxIdx + TAG_TIKTIK_PX.length;
       if (isValidMpegTsAt(buf, afterPx)) {
-        return buf.subarray(afterPx);
+        return asInputView(buf, buf.subarray(afterPx));
       }
     }
     const pngExtracted = extractPayloadFromPngChunks(buf);
     if (pngExtracted && isValidMpegTsAt(pngExtracted, 0)) {
-      return pngExtracted;
+      return asInputView(buf, pngExtracted);
     }
   }
 
   // 3. TIKTIKTSGZ raw marker
-  const tsgzIdx = buf.indexOf(TAG_TIKTIK_TSGZ);
+  const tsgzIdx = indexOfBytes(buf, TAG_TIKTIK_TSGZ);
   if (tsgzIdx >= 0) {
     const after = tsgzIdx + TAG_TIKTIK_TSGZ.length;
     if (after < buf.length && buf[after] === 0x47) {
-      return buf.subarray(after);
+      return asInputView(buf, buf.subarray(after));
     }
   }
 
   // 4. TIKTIK + gzipped MPEG-TS
-  const tikIdx = buf.indexOf(TAG_TIKTIK);
+  const tikIdx = indexOfBytes(buf, TAG_TIKTIK);
   if (tikIdx >= 0) {
     const gzStart = tikIdx + TAG_TIKTIK.length;
     if (gzStart + 2 < buf.length && buf[gzStart] === 0x1f && buf[gzStart + 1] === 0x8b) {
       try {
-        const inflated = zlib.gunzipSync(buf.subarray(gzStart), {
-          maxOutputLength: 24 * 1024 * 1024,
-        });
-        if (inflated.length >= 188) {
-          return inflated;
+        const inflated = gunzipSync(buf.subarray(gzStart));
+        if (inflated.length >= 188 && inflated.length <= 24 * 1024 * 1024) {
+          return asInputView(buf, inflated);
         }
       } catch {
         // fall through to generic scan
@@ -753,7 +767,7 @@ export function stripDecoyMediaHeader(buf: Buffer): Buffer {
   // 5. Fallback scan for valid 188-byte-aligned MPEG-TS sync byte
   for (let i = 0; i <= buf.length - 188; i++) {
     if (isValidMpegTsAt(buf, i)) {
-      return i === 0 ? buf : buf.subarray(i);
+      return i === 0 ? buf : asInputView(buf, buf.subarray(i));
     }
   }
 

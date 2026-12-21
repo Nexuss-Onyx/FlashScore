@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { RefreshCw, WifiOff } from 'lucide-react';
-import { isTauriRuntime, restartDesktopServer } from '../lib/desktop';
+import { isDesktopTauri, restartDesktopServer } from '../lib/desktop';
 
 interface AppStatusStripProps {
   serverDown: boolean;
@@ -50,7 +50,7 @@ export function AppStatusStrip({ serverDown, onRecovered }: AppStatusStripProps)
   const handleRestart = async () => {
     setRestarting(true);
     try {
-      if (isTauriRuntime()) {
+      if (isDesktopTauri()) {
         await restartDesktopServer();
       }
       onRecovered();
@@ -81,7 +81,7 @@ export function AppStatusStrip({ serverDown, onRecovered }: AppStatusStripProps)
           className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/[0.1] hover:bg-white/[0.16] text-white text-[11px] font-medium transition-colors disabled:opacity-50"
         >
           <RefreshCw className={`w-3 h-3 ${restarting ? 'animate-spin' : ''}`} />
-          <span>{isTauriRuntime() ? 'Restart engine' : 'Retry'}</span>
+          <span>{isDesktopTauri() ? 'Restart engine' : 'Retry'}</span>
         </button>
       </div>
     </div>

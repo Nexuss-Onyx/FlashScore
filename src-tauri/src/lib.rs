@@ -1,13 +1,27 @@
-use serde::Serialize;
+#[cfg(target_os = "android")]
+mod android_server;
+
+#[cfg(not(target_os = "android"))]
 use std::io::{Read, Write};
+#[cfg(not(target_os = "android"))]
 use std::net::{TcpListener, TcpStream};
+#[cfg(not(target_os = "android"))]
 use std::path::PathBuf;
+#[cfg(not(target_os = "android"))]
 use std::process::{Child, Command, Stdio};
+#[cfg(not(target_os = "android"))]
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+#[cfg(not(target_os = "android"))]
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_os = "android"))]
 use std::thread;
+#[cfg(not(target_os = "android"))]
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager, RunEvent, State, WebviewUrl};
+
+use serde::Serialize;
+use tauri::{Manager, WebviewUrl};
+#[cfg(not(target_os = "android"))]
+use tauri::{AppHandle, RunEvent, State};
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,6 +34,7 @@ pub struct ServerStatus {
     pub last_error: Option<String>,
 }
 
+#[cfg(not(target_os = "android"))]
 struct ServerSupervisor {
     port: u16,
     url: String,
@@ -32,6 +47,7 @@ struct ServerSupervisor {
     dist_dir: Mutex<Option<PathBuf>>,
 }
 
+#[cfg(not(target_os = "android"))]
 impl ServerSupervisor {
     fn new(port: u16) -> Arc<Self> {
         Arc::new(Self {
@@ -86,7 +102,9 @@ impl ServerSupervisor {
             cmd.env("FLASHSCORE_DIST_DIR", d);
         }
 
-        let child = cmd.spawn().map_err(|e| format!("Failed to spawn local Node server: {e}"))?;
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn local Node server: {e}"))?;
         self.running.store(true, Ordering::SeqCst);
         Ok(child)
     }
@@ -125,6 +143,7 @@ impl ServerSupervisor {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn pick_free_port(preferred: u16) -> u16 {
     if let Ok(listener) = TcpListener::bind(("127.0.0.1", preferred)) {
         drop(listener);
@@ -136,6 +155,7 @@ fn pick_free_port(preferred: u16) -> u16 {
         .unwrap_or(preferred)
 }
 
+#[cfg(not(target_os = "android"))]
 fn check_health_http(port: u16, timeout: Duration) -> bool {
     let addr = match format!("127.0.0.1:{port}").parse() {
         Ok(a) => a,
@@ -159,6 +179,7 @@ fn check_health_http(port: u16, timeout: Duration) -> bool {
     head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
 }
 
+#[cfg(not(target_os = "android"))]
 fn wait_for_health(port: u16, max_wait: Duration) -> bool {
     let start = Instant::now();
     while start.elapsed() < max_wait {
@@ -170,6 +191,7 @@ fn wait_for_health(port: u16, max_wait: Duration) -> bool {
     false
 }
 
+#[cfg(not(target_os = "android"))]
 fn resolve_server_paths(app: &AppHandle) -> (PathBuf, PathBuf) {
     let mut script_candidates = Vec::new();
     let mut dist_candidates = Vec::new();
@@ -199,6 +221,7 @@ fn resolve_server_paths(app: &AppHandle) -> (PathBuf, PathBuf) {
     (script, dist)
 }
 
+#[cfg(not(target_os = "android"))]
 fn is_safe_http_url(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.len() > 4096 {
@@ -207,6 +230,7 @@ fn is_safe_http_url(raw: &str) -> bool {
     trimmed.starts_with("https://") || trimmed.starts_with("http://")
 }
 
+#[cfg(not(target_os = "android"))]
 fn start_supervisor_thread(sup: Arc<ServerSupervisor>) {
     thread::spawn(move || {
         let mut backoff_ms: u64 = 250;
@@ -268,16 +292,19 @@ fn start_supervisor_thread(sup: Arc<ServerSupervisor>) {
     });
 }
 
+#[cfg(not(target_os = "android"))]
 #[tauri::command]
 fn get_server_status(sup: State<'_, Arc<ServerSupervisor>>) -> ServerStatus {
     sup.status()
 }
 
+#[cfg(not(target_os = "android"))]
 #[tauri::command]
 fn restart_local_server(sup: State<'_, Arc<ServerSupervisor>>) -> Result<ServerStatus, String> {
     sup.restart_now()
 }
 
+#[cfg(not(target_os = "android"))]
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     if !is_safe_http_url(&url) {
@@ -293,6 +320,7 @@ fn open_external_url(url: String) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(target_os = "android"))]
 #[tauri::command]
 fn open_in_external_player(url: String, title: Option<String>) -> Result<String, String> {
     if !is_safe_http_url(&url) {
@@ -301,7 +329,6 @@ fn open_in_external_player(url: String, title: Option<String>) -> Result<String,
     let clean_url = url.trim();
     let label = title.unwrap_or_else(|| "FlashScore Live".to_string());
 
-    // Prefer mpv for minimal CPU/RAM hardware-decoded playback on Linux desktops
     let mpv = Command::new("mpv")
         .arg("--force-window=yes")
         .arg("--hwdec=auto-safe")
@@ -333,6 +360,7 @@ fn open_in_external_player(url: String, title: Option<String>) -> Result<String,
     Err("Neither mpv nor vlc is installed. Install mpv for hardware-accelerated playback.".to_string())
 }
 
+#[cfg(not(target_os = "android"))]
 #[tauri::command]
 fn set_always_on_top(window: tauri::WebviewWindow, enabled: bool) -> Result<(), String> {
     window
@@ -340,6 +368,7 @@ fn set_always_on_top(window: tauri::WebviewWindow, enabled: bool) -> Result<(), 
         .map_err(|e| format!("Failed to update window mode: {e}"))
 }
 
+#[cfg(not(target_os = "android"))]
 #[tauri::command]
 fn clear_desktop_cache(sup: State<'_, Arc<ServerSupervisor>>) -> Result<(), String> {
     let addr = format!("127.0.0.1:{}", sup.port)
@@ -355,8 +384,36 @@ fn clear_desktop_cache(sup: State<'_, Arc<ServerSupervisor>>) -> Result<(), Stri
     Ok(())
 }
 
+#[cfg(target_os = "android")]
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Allow older Intel/NVIDIA/nouveau Linux desktops to bypass dmabuf glitches cleanly
+    let _ = WebviewUrl::default();
+    let _ = ServerStatus {
+        url: String::new(),
+        port: 0,
+        running: false,
+        healthy: false,
+        restarts: 0,
+        last_error: None,
+    };
+
+    tauri::Builder::default()
+        .setup(|app| {
+            let started = android_server::start(app.handle().clone())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            if let Some(win) = app.get_webview_window("main") {
+                if let Ok(url) = started.url.parse() {
+                    let _ = win.navigate(url);
+                }
+            }
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running FlashScore Android app");
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn run() {
     if std::env::var("FLASHSCORE_ECO_GPU").as_deref() == Ok("1") {
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
@@ -383,7 +440,6 @@ pub fn run() {
             clear_desktop_cache
         ])
         .setup(move |app| {
-            // In production builds, launch and supervise the bundled local Express server
             if !cfg!(debug_assertions) {
                 let (script, dist) = resolve_server_paths(app.handle());
                 if let Ok(mut g) = supervisor.server_script.lock() {

@@ -1,4 +1,17 @@
-import crypto from 'node:crypto';
+import { cbc, gcm } from '@noble/ciphers/aes.js';
+import { hmac } from '@noble/hashes/hmac.js';
+import { sha256 } from '@noble/hashes/sha2.js';
+import {
+  base64ToBytes,
+  base64UrlToBytes,
+  bytesToBase64UrlNoPad,
+  concatBytes,
+  randomBytes,
+  readEnv,
+  utf8Decode,
+  utf8Encode,
+  writeUint32BE,
+} from './bytes.ts';
 
 export const CRICIFY_PLAYLIST_PREFIX = 'CFP1.';
 export const CRICIFY_PLAYLIST_AAD = 'CFP1';
@@ -18,62 +31,41 @@ const BAKER_STATIC_PAIRS: ReadonlyArray<readonly [string, string]> = [
   ['MqeYGCT4AYKoHKrT', 'oHKrTQuPx8zl8oJ+'],
 ];
 
-function getPlaylistMasterKey(masterKeyB64?: string): Buffer {
+function getPlaylistMasterKey(masterKeyB64?: string): Uint8Array {
   const b64 =
     masterKeyB64 ||
-    process.env.CRICIFY_PLAYLIST_MASTER_KEY ||
+    readEnv('CRICIFY_PLAYLIST_MASTER_KEY') ||
     DEFAULT_PLAYLIST_MASTER_FRAGMENTS.join('');
-  const key = Buffer.from(b64, 'base64');
+  const key = base64ToBytes(b64);
   if (key.length !== 32) {
     throw new Error('Invalid Cricify playlist master key length.');
   }
   return key;
 }
 
-function derivePlaylistEncKey(salt16: Buffer, master32: Buffer): Buffer {
-  const k1 = crypto.createHmac('sha256', salt16).update(master32).digest();
-  return crypto
-    .createHmac('sha256', k1)
-    .update(Buffer.from(CRICIFY_PLAYLIST_KDF_INFO, 'utf8'))
-    .digest();
-}
-
-function encodeBase64UrlNoPad(buf: Buffer): string {
-  return buf
-    .toString('base64')
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/g, '');
-}
-
-function decodeBase64Url(input: string): Buffer {
-  const normalized = input.replace(/-/g, '+').replace(/_/g, '/');
-  const padLen = (4 - (normalized.length % 4)) % 4;
-  return Buffer.from(normalized + '='.repeat(padLen), 'base64');
+function derivePlaylistEncKey(salt16: Uint8Array, master32: Uint8Array): Uint8Array {
+  const k1 = hmac(sha256, salt16, master32);
+  return hmac(sha256, k1, utf8Encode(CRICIFY_PLAYLIST_KDF_INFO));
 }
 
 export function playlistCipherSeal(
   plaintext: string,
   masterKeyB64?: string,
-  randomOverride?: { salt?: Buffer; nonce?: Buffer }
+  randomOverride?: { salt?: Uint8Array; nonce?: Uint8Array }
 ): string {
   const master32 = getPlaylistMasterKey(masterKeyB64);
-  const salt = randomOverride?.salt ?? crypto.randomBytes(16);
-  const nonce = randomOverride?.nonce ?? crypto.randomBytes(12);
+  const salt = randomOverride?.salt ?? randomBytes(16);
+  const nonce = randomOverride?.nonce ?? randomBytes(12);
   if (salt.length !== 16 || nonce.length !== 12) {
     throw new Error('Invalid salt or nonce size for PlaylistCipher.');
   }
 
   const encKey = derivePlaylistEncKey(salt, master32);
-  const cipher = crypto.createCipheriv('aes-256-gcm', encKey, nonce);
-  cipher.setAAD(Buffer.from(CRICIFY_PLAYLIST_AAD, 'utf8'));
-  const ct = Buffer.concat([
-    cipher.update(Buffer.from(plaintext, 'utf8')),
-    cipher.final(),
-  ]);
-  const tag = cipher.getAuthTag();
-  const payload = Buffer.concat([salt, nonce, ct, tag]);
-  return `${CRICIFY_PLAYLIST_PREFIX}${encodeBase64UrlNoPad(payload)}`;
+  const aad = utf8Encode(CRICIFY_PLAYLIST_AAD);
+  // @noble/ciphers gcm().encrypt returns ciphertext || 16-byte auth tag
+  const ctAndTag = gcm(encKey, nonce, aad).encrypt(utf8Encode(plaintext));
+  const payload = concatBytes(salt, nonce, ctAndTag);
+  return `${CRICIFY_PLAYLIST_PREFIX}${bytesToBase64UrlNoPad(payload)}`;
 }
 
 export function playlistCipherOpen(
@@ -85,7 +77,7 @@ export function playlistCipherOpen(
     throw new Error('Invalid CFP1 playlist token prefix.');
   }
 
-  const payload = decodeBase64Url(
+  const payload = base64UrlToBytes(
     trimmed.slice(CRICIFY_PLAYLIST_PREFIX.length)
   );
   if (payload.length < 44) {
@@ -95,15 +87,12 @@ export function playlistCipherOpen(
   const master32 = getPlaylistMasterKey(masterKeyB64);
   const salt = payload.subarray(0, 16);
   const nonce = payload.subarray(16, 28);
-  const tag = payload.subarray(payload.length - 16);
-  const ct = payload.subarray(28, payload.length - 16);
+  const ctAndTag = payload.subarray(28);
 
   const encKey = derivePlaylistEncKey(salt, master32);
-  const decipher = crypto.createDecipheriv('aes-256-gcm', encKey, nonce);
-  decipher.setAAD(Buffer.from(CRICIFY_PLAYLIST_AAD, 'utf8'));
-  decipher.setAuthTag(tag);
-  const pt = Buffer.concat([decipher.update(ct), decipher.final()]);
-  return pt.toString('utf8');
+  const aad = utf8Encode(CRICIFY_PLAYLIST_AAD);
+  const pt = gcm(encKey, nonce, aad).decrypt(ctAndTag);
+  return utf8Decode(pt);
 }
 
 export function utcAccessToken(
@@ -119,17 +108,16 @@ function isPlausibleJsonText(text: string): boolean {
 }
 
 function tryAes128CbcDecrypt(
-  ciphertext: Buffer,
-  key: Buffer,
-  iv: Buffer
+  ciphertext: Uint8Array,
+  key: Uint8Array,
+  iv: Uint8Array
 ): string | null {
   if (ciphertext.length === 0 || ciphertext.length % 16 !== 0) {
     return null;
   }
   try {
-    const decipher = crypto.createDecipheriv('aes-128-cbc', key, iv);
-    const out = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-    const text = out.toString('utf8');
+    const out = cbc(key, iv).decrypt(ciphertext);
+    const text = utf8Decode(out);
     return isPlausibleJsonText(text) ? text : null;
   } catch {
     return null;
@@ -142,9 +130,9 @@ export function bakerMerge(input: string): string {
   if (!trimmed) return input;
   if (isPlausibleJsonText(trimmed)) return input;
 
-  let raw: Buffer;
+  let raw: Uint8Array;
   try {
-    raw = Buffer.from(trimmed, 'base64');
+    raw = base64ToBytes(trimmed);
   } catch {
     return input;
   }
@@ -153,22 +141,18 @@ export function bakerMerge(input: string): string {
   // Attempt 1: iv1 (16B) + stream-XOR'd AES-128-CBC ciphertext
   if (raw.length > 16) {
     const iv1 = raw.subarray(0, 16);
-    const ct = Buffer.from(raw.subarray(16));
+    const ct = new Uint8Array(raw.subarray(16));
     let counter = 0;
+    const ctr = new Uint8Array(4);
     for (let pos = 0; pos < ct.length; pos += 32) {
-      const ctr = Buffer.allocUnsafe(4);
-      ctr.writeUInt32BE(counter++, 0);
-      const pad = crypto
-        .createHash('sha256')
-        .update(iv1)
-        .update(ctr)
-        .digest();
+      writeUint32BE(ctr, 0, counter++);
+      const pad = sha256(concatBytes(iv1, ctr));
       const end = Math.min(pos + 32, ct.length);
       for (let i = pos; i < end; i++) {
         ct[i] ^= pad[i - pos];
       }
     }
-    const derived = crypto.createHash('sha256').update(iv1).digest();
+    const derived = sha256(iv1);
     const decrypted1 = tryAes128CbcDecrypt(
       ct,
       derived.subarray(0, 16),
@@ -183,8 +167,8 @@ export function bakerMerge(input: string): string {
   for (const [keyStr, ivStr] of BAKER_STATIC_PAIRS) {
     const decrypted2 = tryAes128CbcDecrypt(
       raw,
-      Buffer.from(keyStr, 'utf8'),
-      Buffer.from(ivStr, 'utf8')
+      utf8Encode(keyStr),
+      utf8Encode(ivStr)
     );
     if (decrypted2 !== null) {
       return decrypted2;
@@ -238,17 +222,16 @@ export function decryptLegacyPlaylistBlob(blob: string): string | null {
     const ivB64 = trimmed.slice(10, 34);
     const keyB64 = trimmed.slice(trimmed.length - 54, trimmed.length - 10);
 
-    const key = Buffer.from(keyB64, 'base64');
-    const iv = Buffer.from(ivB64, 'base64');
-    const ct = Buffer.from(ctB64, 'base64');
+    const key = base64ToBytes(keyB64);
+    const iv = base64ToBytes(ivB64);
+    const ct = base64ToBytes(ctB64);
 
     if (key.length !== 32 || iv.length !== 16 || ct.length === 0) {
       return null;
     }
 
-    const decipher = crypto.createDecipheriv('aes-256-cbc', key, iv);
-    const out = Buffer.concat([decipher.update(ct), decipher.final()]);
-    return out.toString('utf8');
+    const out = cbc(key, iv).decrypt(ct);
+    return utf8Decode(out);
   } catch {
     return null;
   }

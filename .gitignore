@@ -2,6 +2,7 @@ node_modules/
 build/
 dist/
 dist-server/
+out-apk/
 coverage/
 src-tauri/target/
 src-tauri/gen/

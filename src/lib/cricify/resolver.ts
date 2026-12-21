@@ -1,4 +1,13 @@
-import crypto from 'node:crypto';
+import { md5 } from '@noble/hashes/legacy.js';
+import {
+  base64ToBytes,
+  base64UrlToBytes,
+  bytesToBase64UrlNoPad,
+  bytesToHex,
+  randomBytes,
+  utf8Decode,
+  utf8Encode,
+} from './bytes.ts';
 import {
   CRICIFY_ACCESS_HEADER,
   unwrapDrakeResponse,
@@ -335,7 +344,7 @@ export function extractHtmlStreamCandidates(
   const b64Re = /["']([A-Za-z0-9+/=]{30,300})["']/g;
   while ((m = b64Re.exec(html)) !== null) {
     try {
-      const decoded = Buffer.from(m[1], 'base64').toString('utf8');
+      const decoded = utf8Decode(base64ToBytes(m[1]));
       if (/^https?:\/\//i.test(decoded)) {
         tryAdd(decoded);
       }
@@ -411,32 +420,21 @@ export function buildRapidStreamzTokenBody(salt: string): {
   token: string;
   hash: string;
 } {
-  const rawToken = crypto.randomBytes(16).toString('hex');
-  const hash = crypto
-    .createHash('md5')
-    .update(`${rawToken}${salt}`, 'utf8')
-    .digest('hex');
+  const rawToken = bytesToHex(randomBytes(16));
+  const hash = bytesToHex(md5(utf8Encode(`${rawToken}${salt}`)));
   return { token: rawToken, hash };
 }
 
 export function encodeHeaderBlob(headers: Record<string, string>): string {
   const entries = Object.entries(headers).filter(([, v]) => Boolean(v));
   if (entries.length === 0) return '';
-  return Buffer.from(JSON.stringify(Object.fromEntries(entries)), 'utf8')
-    .toString('base64')
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/g, '');
+  return bytesToBase64UrlNoPad(utf8Encode(JSON.stringify(Object.fromEntries(entries))));
 }
 
 export function decodeHeaderBlob(encoded: string): Record<string, string> {
   if (!encoded || encoded.length > 4096) return {};
   try {
-    const normalized = encoded.replace(/-/g, '+').replace(/_/g, '/');
-    const pad = (4 - (normalized.length % 4)) % 4;
-    const json = Buffer.from(normalized + '='.repeat(pad), 'base64').toString(
-      'utf8'
-    );
+    const json = utf8Decode(base64UrlToBytes(encoded));
     const obj = JSON.parse(json) as Record<string, unknown>;
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
     const out: Record<string, string> = {};

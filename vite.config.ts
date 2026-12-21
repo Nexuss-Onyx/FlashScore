@@ -10,6 +10,20 @@ export default defineConfig(() => {
     plugins: [
       react(),
       tailwindcss(),
+      {
+        name: 'cricify-ssrf-browser-shim',
+        enforce: 'pre',
+        resolveId(source: string, importer?: string) {
+          if (
+            source === './ssrf.ts' &&
+            importer &&
+            importer.replace(/\\/g, '/').includes('/src/lib/cricify/')
+          ) {
+            return path.resolve(__dirname, 'src/lib/cricify/ssrf.browser.ts');
+          }
+          return null;
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

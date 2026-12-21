@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Pin, RefreshCw, SlidersHorizontal, Trash2 } from 'lucide-react';
 import {
   clearAllCaches,
-  isTauriRuntime,
+  isDesktopTauri,
   type PerfMode,
   restartDesktopServer,
   setDesktopAlwaysOnTop,
@@ -25,7 +25,7 @@ export function DesktopPrefsButton({
   const [alwaysOnTop, setAlwaysOnTop] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
-  const tauri = isTauriRuntime();
+  const tauri = isDesktopTauri();
 
   useEffect(() => {
     if (!open) return;

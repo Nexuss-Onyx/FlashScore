@@ -1,4 +1,10 @@
-import crypto from 'node:crypto';
+import {
+  base64ToBytes,
+  bytesToBase64UrlNoPad,
+  randomBytes,
+  readEnv,
+  utf8Decode,
+} from './bytes.ts';
 import { bakerMerge } from './crypto.ts';
 import { safeFetch, type LookupAllFn } from './ssrf.ts';
 import type { CricifyBootstrapData, CricifyRemoteConfig } from './types.ts';
@@ -22,20 +28,15 @@ export function stripTrailingSlashes(url: string): string {
 
 function getFirebaseApiKey(): string {
   return (
-    process.env.CRICIFY_FIREBASE_API_KEY ||
-    Buffer.from(FIREBASE_API_KEY_B64, 'base64').toString('utf8')
+    readEnv('CRICIFY_FIREBASE_API_KEY') ||
+    utf8Decode(base64ToBytes(FIREBASE_API_KEY_B64))
   );
 }
 
 function generateFirebaseFid(): string {
-  const bytes = crypto.randomBytes(17);
+  const bytes = randomBytes(17);
   bytes[0] = (bytes[0] & 0x0f) | 0x70;
-  return bytes
-    .toString('base64')
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/g, '')
-    .slice(0, 22);
+  return bytesToBase64UrlNoPad(bytes).slice(0, 22);
 }
 
 export function evaluateRemoteConfigParam(
@@ -137,7 +138,7 @@ export class CricifyConfigManager {
   constructor(options: CricifyConfigManagerOptions = {}) {
     this.countryCode = (
       options.countryCode ||
-      process.env.CRICIFY_COUNTRY ||
+      readEnv('CRICIFY_COUNTRY') ||
       'US'
     )
       .trim()
@@ -185,13 +186,13 @@ export class CricifyConfigManager {
 
   private async loadConfig(): Promise<CricifyRemoteConfig> {
     const fetchedAt = new Date().toISOString();
-    const envBase = stripTrailingSlashes(process.env.CRICIFY_API_BASE || '');
-    const envUa = (process.env.CRICIFY_USER_AGENT || '').trim();
+    const envBase = stripTrailingSlashes(readEnv('CRICIFY_API_BASE') || '');
+    const envUa = (readEnv('CRICIFY_USER_AGENT') || '').trim();
 
     if (envBase) {
       return {
         cricApi2: envBase,
-        cricApi1: stripTrailingSlashes(process.env.CRICIFY_API_SECONDARY || '') || null,
+        cricApi1: stripTrailingSlashes(readEnv('CRICIFY_API_SECONDARY') || '') || null,
         userAgent: envUa || DEFAULT_CRICIFY_USER_AGENT,
         r2ConfigUrls: [],
         countryCode: this.countryCode,

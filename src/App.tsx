@@ -47,6 +47,7 @@ import {
 } from './lib/perf';
 import {
   applyPerfModeAttribute,
+  isAndroidApp,
   loadPerfMode,
   type PerfMode,
   savePerfMode,
@@ -453,6 +454,33 @@ export default function App() {
         void fetchMatchSummary(selectedMatch, false, fresh);
       }
     };
+
+    if (isAndroidApp()) {
+      // Android in-app engine skips SSE in favor of clean direct match polling
+      void fetchMatchSummary(selectedMatch, false, wantsFresh);
+      if (selectedMatch.state !== 'post') {
+        const intervalMs = selectedMatch.state === 'in' ? 1500 : 5000;
+        const pollId = window.setInterval(() => {
+          if (!closed && document.visibilityState === 'visible') {
+            void fetchMatchSummary(selectedMatch, true, true);
+          }
+        }, intervalMs);
+        const onReturnAndroid = () => {
+          if (document.visibilityState === 'visible') {
+            void fetchMatchSummary(selectedMatch, true, true);
+          }
+        };
+        document.addEventListener('visibilitychange', onReturnAndroid);
+        return () => {
+          closed = true;
+          window.clearInterval(pollId);
+          document.removeEventListener('visibilitychange', onReturnAndroid);
+        };
+      }
+      return () => {
+        closed = true;
+      };
+    }
 
     connect(wantsFresh);
 
