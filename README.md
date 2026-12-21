@@ -8,7 +8,7 @@ Download the latest installer from the [Releases page](https://github.com/Nexuss
 
 ### Debian / Ubuntu (`.deb`)
 ```bash
-sudo apt install ./FlashScore_1.0.0_amd64.deb
+curl -fL -o /tmp/FlashScore_1.0.0_amd64.deb https://github.com/Nexuss-Onyx/FlashScore/releases/download/v1.0.0/FlashScore_1.0.0_amd64.deb && sudo apt install -y /tmp/FlashScore_1.0.0_amd64.deb && rm -f /tmp/FlashScore_1.0.0_amd64.deb
 ```
 
 ### Fedora / RHEL (`.rpm`)
