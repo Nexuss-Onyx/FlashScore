@@ -8,6 +8,7 @@
     "build": "vite build",
     "build:server": "esbuild server.ts --bundle --platform=node --format=esm --define:process.env.NODE_ENV='\"production\"' --banner:js=\"import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);\" --external:vite --outfile=dist-server/server.mjs",
     "build:desktop": "npm run build && npm run build:server",
+    "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build --bundles appimage,deb,rpm",
     "tauri:android:init": "tauri android init --ci",
