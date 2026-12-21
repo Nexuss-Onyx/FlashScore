@@ -1,0 +1,6 @@
+kind: wasmer.io/App.v0
+name: united-score
+owner: nexuss0781
+domain: united-score.wasmer.app
+package: nexuss0781/flashscore-cricify
+command: flashscore

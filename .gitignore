@@ -10,3 +10,7 @@ coverage/
 Public/
 public/
 .playwright-cli/
+wasmer.tar.gz
+bin/
+lib/
+include/
