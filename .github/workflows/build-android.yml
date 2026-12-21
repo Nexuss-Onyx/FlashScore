@@ -40,10 +40,11 @@ jobs:
           fi
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKMANAGER" --licenses > /dev/null || true
-          NDK_DIR=$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)
-          if [ -z "$NDK_DIR" ]; then
+          # Pin NDK r27 (27.2.12479018): supports Android 5.1 (API 22) Bionic sysroot AND 16KB page size for Android 15+
+          # Avoid NDK 30+ which dropped Lollipop (API 21/22) sysroot support.
+          NDK_DIR="$ANDROID_HOME/ndk/27.2.12479018"
+          if [ ! -d "$NDK_DIR" ]; then
             "$SDKMANAGER" "ndk;27.2.12479018"
-            NDK_DIR="$ANDROID_HOME/ndk/27.2.12479018"
           fi
           echo "Using NDK_HOME=$NDK_DIR"
           echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
@@ -92,9 +93,15 @@ jobs:
                   p.write_text(t, encoding="utf-8")
                   print(f"Patched SDK levels in {p}")
 
+          tauri_gradle = android_root / "app" / "tauri.build.gradle.kts"
+          if tauri_gradle.exists():
+              print("=== tauri.build.gradle.kts ===")
+              print(tauri_gradle.read_text(encoding="utf-8"))
+
           gtext = gradle_path.read_text(encoding="utf-8")
 
-          # Ensure native multiDex & legacy packaging (extractNativeLibs=true for API 22 compatibility)
+          # Re-apply defaultConfig SDK bounds & legacy JNI packaging AFTER tauri.build.gradle.kts
+          # so nothing resets minSdk=22 or extractNativeLibs=true.
           if "multiDexEnabled" not in gtext:
               gtext = re.sub(
                   r'(targetSdk\s*=\s*35)',
@@ -106,6 +113,12 @@ jobs:
           if "useLegacyPackaging" not in gtext:
               packaging_block = """
           android {
+              compileSdk = 36
+              defaultConfig {
+                  minSdk = 22
+                  targetSdk = 35
+                  multiDexEnabled = true
+              }
               packaging {
                   jniLibs {
                       useLegacyPackaging = true
@@ -202,10 +215,16 @@ jobs:
               if pm and pm.group(1) not in override_libs:
                   override_libs.append(pm.group(1))
           override_val = ",".join(override_libs)
-          if "<uses-sdk" not in text:
+          uses_sdk_tag = (
+              f'<uses-sdk android:minSdkVersion="22" android:targetSdkVersion="35" '
+              f'tools:overrideLibrary="{override_val}" />'
+          )
+          if "<uses-sdk" in text:
+              text = re.sub(r'<uses-sdk\b[^>]*/?>', uses_sdk_tag, text, count=1)
+          else:
               text = re.sub(
                   r'(<manifest\b[^>]*>)',
-                  rf'\1\n    <uses-sdk tools:overrideLibrary="{override_val}" />',
+                  rf'\1\n    {uses_sdk_tag}',
                   text,
                   count=1,
               )
@@ -320,13 +339,81 @@ jobs:
             "$ALIGNED"
 
           "$APKSIGNER" verify --min-sdk-version 22 --verbose "$OUT_APK"
+          "$AAPT2" dump xmltree "$OUT_APK" --file AndroidManifest.xml | head -n 60
           BADGING=$("$AAPT2" dump badging "$OUT_APK")
-          echo "$BADGING" | grep -E "package:|sdkVersion:|targetSdkVersion:|native-code:|uses-permission:|application-debuggable" || true
-          echo "$BADGING" | grep -q "sdkVersion:'22'" || { echo "ERROR: minSdkVersion is not 22!"; exit 1; }
-          echo "$BADGING" | grep -q "targetSdkVersion:'35'" || { echo "ERROR: targetSdkVersion is not 35!"; exit 1; }
+          echo "$BADGING" | grep -iE "package:|sdkVersion:|targetSdkVersion:|native-code:|uses-permission:|application-debuggable" || true
           echo "$BADGING" | grep -q "armeabi-v7a" || { echo "ERROR: missing armeabi-v7a!"; exit 1; }
           echo "$BADGING" | grep -q "arm64-v8a" || { echo "ERROR: missing arm64-v8a!"; exit 1; }
           echo "$BADGING" | grep -q "x86_64" || { echo "ERROR: missing x86_64!"; exit 1; }
+
+          python3 - "$OUT_APK" <<'PY'
+          import struct, sys, zipfile
+
+          apk_path = sys.argv[1]
+          with zipfile.ZipFile(apk_path) as z:
+              names = set(z.namelist())
+              for abi in ("arm64-v8a", "armeabi-v7a", "x86_64"):
+                  so_name = f"lib/{abi}/libflashscore_desktop_lib.so"
+                  assert so_name in names, f"Missing {so_name}"
+                  info = z.getinfo(so_name)
+                  print(f"SO {so_name}: size={info.file_size} compress={info.compress_type}")
+              sf = [n for n in names if n.startswith("META-INF/") and n.endswith(".SF")]
+              rsa = [n for n in names if n.startswith("META-INF/") and (n.endswith(".RSA") or n.endswith(".EC") or n.endswith(".DSA"))]
+              assert sf and rsa, f"Missing v1 JAR signature files: {sf} {rsa}"
+
+              data = z.read("AndroidManifest.xml")
+              pos = 8
+              str_pool = []
+              parsed_tags = {}
+              while pos < len(data):
+                  ctype, hsz, csz = struct.unpack("<HHI", data[pos:pos+8])
+                  if ctype == 0x0001:
+                      sc, stc, flags, sstart, ststart = struct.unpack("<IIIII", data[pos+8:pos+28])
+                      is_utf8 = (flags & 0x100) != 0
+                      offsets = struct.unpack(f"<{sc}I", data[pos+28:pos+28+sc*4])
+                      base = pos + sstart
+                      for off in offsets:
+                          p = base + off
+                          if is_utf8:
+                              l = data[p]; p += 1
+                              if l & 0x80: p += 1
+                              bl = data[p]; p += 1
+                              if bl & 0x80: bl = ((bl & 0x7f) << 8) | data[p]; p += 1
+                              str_pool.append(data[p:p+bl].decode("utf-8", "replace"))
+                          else:
+                              l = struct.unpack("<H", data[p:p+2])[0]; p += 2
+                              str_pool.append(data[p:p+l*2].decode("utf-16le", "replace"))
+                  elif ctype == 0x0102:
+                      name_idx = struct.unpack("<I", data[pos+20:pos+24])[0]
+                      attr_start, attr_size, attr_count = struct.unpack("<HHH", data[pos+24:pos+30])
+                      tag = str_pool[name_idx] if name_idx < len(str_pool) else str(name_idx)
+                      if tag in ("manifest", "uses-sdk", "application", "activity"):
+                          attrs = {}
+                          for i in range(attr_count):
+                              ap = pos + 16 + attr_start + i * attr_size
+                              ns, aname, araw, asz, az, atype, adata = struct.unpack("<IIIHBBI", data[ap:ap+20])
+                              an = str_pool[aname] if aname < len(str_pool) else str(aname)
+                              if atype == 0x03 and adata < len(str_pool):
+                                  av = str_pool[adata]
+                              elif atype == 0x12:
+                                  av = (adata != 0)
+                              else:
+                                  av = adata
+                              attrs[an] = av
+                          parsed_tags[tag] = attrs
+                          print(f"AXML <{tag}>: {attrs}")
+                  pos += csz
+
+              uses_sdk = parsed_tags.get("uses-sdk", {})
+              assert uses_sdk.get("minSdkVersion") == 22, f"Expected minSdkVersion=22, got {uses_sdk}"
+              assert uses_sdk.get("targetSdkVersion") == 35, f"Expected targetSdkVersion=35, got {uses_sdk}"
+              app = parsed_tags.get("application", {})
+              assert app.get("usesCleartextTraffic") is True, f"Expected usesCleartextTraffic=True, got {app}"
+              assert app.get("hardwareAccelerated") is True, f"Expected hardwareAccelerated=True, got {app}"
+              act = parsed_tags.get("activity", {})
+              assert act.get("exported") is True, f"Expected activity exported=True, got {act}"
+              print("ALL BINARY AXML + ABI + SIGNATURE CHECKS PASSED!")
+          PY
 
           rm -f /tmp/release.jks "$ALIGNED"
           ls -lh out-apk/
