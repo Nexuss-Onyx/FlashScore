@@ -25,7 +25,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
 
       - uses: swatinem/rust-cache@v2
         with:
@@ -56,7 +56,7 @@ jobs:
       - name: Run unit tests & typecheck
         run: npm test && npm run lint
 
-      - name: Initialize Tauri v2 Android project & security config
+      - name: Initialize Tauri v2 Android project (Android 5.1 - 15+ compatibility)
         run: |
           rm -rf src-tauri/gen/android
           npx tauri android init --ci
@@ -71,42 +71,148 @@ jobs:
             </domain-config>
           </network-security-config>
           EOF
+
           python3 - <<'PY'
           import pathlib, re
-          manifest_path = pathlib.Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
+
+          android_root = pathlib.Path("src-tauri/gen/android")
+          gradle_path = android_root / "app" / "build.gradle.kts"
+          gtext = gradle_path.read_text(encoding="utf-8")
+          print("=== ORIGINAL app/build.gradle.kts ===")
+          print(gtext)
+
+          # Pin compileSdk=35, targetSdk=35 (avoid preview SDK 37), and minSdk=22 (Android 5.1+)
+          for p in sorted(android_root.rglob("*.gradle.kts")):
+              t = p.read_text(encoding="utf-8")
+              orig = t
+              t = re.sub(r'\bcompileSdk\s*=\s*\d+', 'compileSdk = 35', t)
+              t = re.sub(r'\bminSdk\s*=\s*\d+', 'minSdk = 22', t)
+              t = re.sub(r'\btargetSdk\s*=\s*\d+', 'targetSdk = 35', t)
+              if t != orig:
+                  p.write_text(t, encoding="utf-8")
+                  print(f"Patched SDK levels in {p}")
+
+          gtext = gradle_path.read_text(encoding="utf-8")
+
+          # Ensure native multiDex & legacy packaging (extractNativeLibs=true for API 22 compatibility)
+          if "multiDexEnabled" not in gtext:
+              gtext = re.sub(
+                  r'(targetSdk\s*=\s*35)',
+                  r'\1\n        multiDexEnabled = true',
+                  gtext,
+                  count=1,
+              )
+
+          if "useLegacyPackaging" not in gtext:
+              packaging_block = """
+          android {
+              packaging {
+                  jniLibs {
+                      useLegacyPackaging = true
+                  }
+              }
+          }
+          """
+              gtext = gtext + "\n" + packaging_block
+
+          # Pin AndroidX deps to releases compatible with minSdk=22 & compileSdk=35
+          if "resolutionStrategy" not in gtext:
+              force_block = """
+          configurations.all {
+              resolutionStrategy {
+                  force("androidx.core:core:1.15.0")
+                  force("androidx.core:core-ktx:1.15.0")
+                  force("androidx.appcompat:appcompat:1.7.0")
+                  force("androidx.appcompat:appcompat-resources:1.7.0")
+                  force("androidx.activity:activity:1.9.3")
+                  force("androidx.activity:activity-ktx:1.9.3")
+                  force("androidx.webkit:webkit:1.12.1")
+                  force("com.google.android.material:material:1.12.0")
+                  force("androidx.lifecycle:lifecycle-runtime:2.8.7")
+                  force("androidx.lifecycle:lifecycle-common:2.8.7")
+                  force("androidx.lifecycle:lifecycle-viewmodel:2.8.7")
+              }
+          }
+          """
+              gtext = gtext + "\n" + force_block
+
+          gradle_path.write_text(gtext, encoding="utf-8")
+          print("=== PATCHED app/build.gradle.kts ===")
+          print(gtext)
+
+          # Patch AndroidManifest.xml for Android 5.1 through Android 15+ compatibility
+          manifest_path = android_root / "app" / "src" / "main" / "AndroidManifest.xml"
           text = manifest_path.read_text(encoding="utf-8")
+          print("=== ORIGINAL AndroidManifest.xml ===")
+          print(text)
+
+          # Ensure INTERNET & ACCESS_NETWORK_STATE permissions and optional device features
+          perms = []
           if 'android.permission.INTERNET' not in text:
-              text = text.replace('<application', '<uses-permission android:name="android.permission.INTERNET" />\n    <application', 1)
-          if 'android:networkSecurityConfig=' not in text:
-              text = re.sub(
+              perms.append('    <uses-permission android:name="android.permission.INTERNET" />')
+          if 'android.permission.ACCESS_NETWORK_STATE' not in text:
+              perms.append('    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />')
+          if 'android.hardware.touchscreen' not in text:
+              perms.append('    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />')
+          if 'android.software.leanback' not in text:
+              perms.append('    <uses-feature android:name="android.software.leanback" android:required="false" />')
+          if perms:
+              text = text.replace('<application', '\n'.join(perms) + '\n\n    <application', 1)
+
+          def set_app_attr(src: str, attr: str, value: str) -> str:
+              pat = rf'({re.escape(attr)}\s*=\s*)"[^"]*"'
+              if re.search(pat, src):
+                  return re.sub(pat, rf'\1"{value}"', src, count=1)
+              return re.sub(
                   r'<application\b',
-                  '<application\n        android:networkSecurityConfig="@xml/network_security_config"',
+                  f'<application\n        {attr}="{value}"',
+                  src,
+                  count=1,
+              )
+
+          text = set_app_attr(text, 'android:networkSecurityConfig', '@xml/network_security_config')
+          text = set_app_attr(text, 'android:hardwareAccelerated', 'true')
+          # extractNativeLibs=true ensures clean installation on Android 5.1 (API 22) as well as 6-15+
+          text = set_app_attr(text, 'android:extractNativeLibs', 'true')
+          # On API 24+, networkSecurityConfig overrides usesCleartextTraffic (restricting cleartext
+          # strictly to 127.0.0.1/localhost). Setting true here keeps loopback working on API 22-23.
+          text = set_app_attr(text, 'android:usesCleartextTraffic', 'true')
+
+          # Ensure MainActivity explicitly declares android:exported="true" (required on Android 12+)
+          if 'android:exported=' not in text:
+              text = re.sub(
+                  r'(<activity\b[^>]*MainActivity)',
+                  r'\1 android:exported="true"',
                   text,
                   count=1,
               )
-          if 'android:hardwareAccelerated=' not in text:
-              text = re.sub(
-                  r'<application\b',
-                  '<application\n        android:hardwareAccelerated="true"',
-                  text,
-                  count=1,
-              )
+
           manifest_path.write_text(text, encoding="utf-8")
-          print(manifest_path.read_text(encoding="utf-8"))
+          print("=== PATCHED AndroidManifest.xml ===")
+          print(text)
+
+          for kt in sorted((android_root / "app" / "src" / "main").rglob("*.kt")):
+              print(f"=== {kt} ===")
+              print(kt.read_text(encoding="utf-8"))
           PY
 
-      - name: Build Tauri v2 Android APK (arm64-v8a release)
-        run: npx tauri android build --apk --target aarch64 --config src-tauri/tauri.android.conf.json
+      - name: Build Tauri v2 Universal Android APK (arm64-v8a + armeabi-v7a + x86_64)
+        run: npx tauri android build --apk --target aarch64 --target armv7 --target x86_64 --config src-tauri/tauri.android.conf.json
 
-      - name: Align & sign release APK (v2+v3)
+      - name: Align, sign (v1+v2+v3, minSdk 22) & verify universal APK
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          RAW_APK=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | sort | head -n 1)
-          echo "Found APK: $RAW_APK"
+          echo "All generated APKs:"
+          find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | sort
+          RAW_APK=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*universal*.apk' | sort | head -n 1 || true)
+          if [ -z "$RAW_APK" ]; then
+            RAW_APK=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | sort | head -n 1 || true)
+          fi
+          echo "Selected APK: $RAW_APK"
           if [ -z "$RAW_APK" ]; then
             echo "No APK generated!"
             exit 1
@@ -114,11 +220,12 @@ jobs:
           BT_DIR="$ANDROID_HOME/build-tools/35.0.0"
           ZIPALIGN="$BT_DIR/zipalign"
           APKSIGNER="$BT_DIR/apksigner"
+          AAPT2="$BT_DIR/aapt2"
           mkdir -p out-apk
           ALIGNED="out-apk/aligned.apk"
           VERSION="${GITHUB_REF_NAME#v}"
-          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="1.1.0"; fi
-          OUT_APK="out-apk/FlashScore_${VERSION}_arm64.apk"
+          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="1.2.0"; fi
+          OUT_APK="out-apk/FlashScore_${VERSION}_universal.apk"
 
           "$ZIPALIGN" -f -p 4 "$RAW_APK" "$ALIGNED"
 
@@ -142,13 +249,22 @@ jobs:
             --ks-key-alias "$ALIAS" \
             --ks-pass "pass:$KS_PASS" \
             --key-pass "pass:$KEY_PASS" \
+            --min-sdk-version 22 \
             --v1-signing-enabled true \
             --v2-signing-enabled true \
             --v3-signing-enabled true \
             --out "$OUT_APK" \
             "$ALIGNED"
 
-          "$APKSIGNER" verify --verbose "$OUT_APK"
+          "$APKSIGNER" verify --min-sdk-version 22 --verbose "$OUT_APK"
+          BADGING=$("$AAPT2" dump badging "$OUT_APK")
+          echo "$BADGING" | grep -E "package:|sdkVersion:|targetSdkVersion:|native-code:|uses-permission:|application-debuggable" || true
+          echo "$BADGING" | grep -q "sdkVersion:'22'" || { echo "ERROR: minSdkVersion is not 22!"; exit 1; }
+          echo "$BADGING" | grep -q "targetSdkVersion:'35'" || { echo "ERROR: targetSdkVersion is not 35!"; exit 1; }
+          echo "$BADGING" | grep -q "armeabi-v7a" || { echo "ERROR: missing armeabi-v7a!"; exit 1; }
+          echo "$BADGING" | grep -q "arm64-v8a" || { echo "ERROR: missing arm64-v8a!"; exit 1; }
+          echo "$BADGING" | grep -q "x86_64" || { echo "ERROR: missing x86_64!"; exit 1; }
+
           rm -f /tmp/release.jks "$ALIGNED"
           ls -lh out-apk/
 

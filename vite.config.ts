@@ -79,6 +79,12 @@ export default defineConfig(() => {
         '@': path.resolve(__dirname, '.'),
       },
     },
+    build: {
+      // Chrome 67+ supports BigInt (needed by @noble/ciphers/hashes) while transpiling
+      // newer ES2021+ syntax so older Android WebViews parse cleanly.
+      target: ['es2020', 'chrome67'],
+      cssTarget: 'chrome67',
+    },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.

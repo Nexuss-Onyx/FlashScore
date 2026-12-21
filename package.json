@@ -12,7 +12,7 @@
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build --bundles appimage,deb,rpm",
     "tauri:android:init": "tauri android init --ci",
-    "tauri:android:build": "tauri android build --apk --target aarch64 --config src-tauri/tauri.android.conf.json",
+    "tauri:android:build": "tauri android build --apk --target aarch64 --target armv7 --target x86_64 --config src-tauri/tauri.android.conf.json",
     "start": "node server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist dist-server server.js",

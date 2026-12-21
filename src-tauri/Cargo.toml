@@ -1,6 +1,6 @@
 [package]
 name = "flashscore-desktop"
-version = "1.1.0"
+version = "1.2.0"
 description = "Crash-tolerant Linux desktop & Android app for live football scores, commentary, lineups & low-latency TV streaming."
 edition = "2021"
 
