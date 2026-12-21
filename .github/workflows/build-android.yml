@@ -115,7 +115,7 @@ jobs:
           """
               gtext = gtext + "\n" + packaging_block
 
-          # Pin AndroidX deps to releases compatible with minSdk=22 & compileSdk=35
+          # Pin AndroidX deps to releases compatible with minSdk=22 & compileSdk=36 (lifecycle 2.8.7 supports API 21+)
           if "resolutionStrategy" not in gtext:
               force_block = """
           configurations.all {
@@ -128,9 +128,22 @@ jobs:
                   force("androidx.activity:activity-ktx:1.9.3")
                   force("androidx.webkit:webkit:1.12.1")
                   force("com.google.android.material:material:1.12.0")
-                  force("androidx.lifecycle:lifecycle-runtime:2.8.7")
+                  force("androidx.savedstate:savedstate:1.2.1")
+                  force("androidx.savedstate:savedstate-ktx:1.2.1")
                   force("androidx.lifecycle:lifecycle-common:2.8.7")
+                  force("androidx.lifecycle:lifecycle-common-java8:2.8.7")
+                  force("androidx.lifecycle:lifecycle-runtime:2.8.7")
+                  force("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+                  force("androidx.lifecycle:lifecycle-runtime-android:2.8.7")
                   force("androidx.lifecycle:lifecycle-viewmodel:2.8.7")
+                  force("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7")
+                  force("androidx.lifecycle:lifecycle-viewmodel-savedstate:2.8.7")
+                  force("androidx.lifecycle:lifecycle-livedata:2.8.7")
+                  force("androidx.lifecycle:lifecycle-livedata-core:2.8.7")
+                  force("androidx.lifecycle:lifecycle-livedata-core-ktx:2.8.7")
+                  force("androidx.lifecycle:lifecycle-process:2.8.7")
+                  force("androidx.arch.core:core-common:2.2.0")
+                  force("androidx.arch.core:core-runtime:2.2.0")
               }
           }
           """
@@ -147,7 +160,7 @@ jobs:
           print(text)
 
           # Ensure xmlns:tools is present and declare tools:overrideLibrary so minSdk=22 merges
-          # cleanly with :tauri-android (whose AAR declares 24) and androidx.webkit/core libs.
+          # cleanly with :tauri-android (whose AAR declares 24) and any AndroidX helper libraries.
           if 'xmlns:tools=' not in text:
               text = text.replace(
                   'xmlns:android="http://schemas.android.com/apk/res/android"',
@@ -166,13 +179,21 @@ jobs:
               "androidx.core.ktx",
               "androidx.appcompat",
               "androidx.appcompat.resources",
+              "androidx.savedstate",
+              "androidx.savedstate.ktx",
               "androidx.lifecycle.runtime",
+              "androidx.lifecycle.runtime.ktx",
               "androidx.lifecycle.viewmodel",
+              "androidx.lifecycle.viewmodel.ktx",
+              "androidx.lifecycle.viewmodel.savedstate",
+              "androidx.lifecycle.livedata",
+              "androidx.lifecycle.livedata.core",
+              "androidx.lifecycle.livedata.core.ktx",
               "androidx.lifecycle.process",
+              "androidx.arch.core.runtime",
               "androidx.startup",
               "androidx.profileinstaller",
           ]
-          # Also scan tauri-android / gen/android for any extra manifest package names
           for m in android_root.rglob("AndroidManifest.xml"):
               if m == manifest_path:
                   continue
@@ -215,8 +236,7 @@ jobs:
 
           text = set_app_attr(text, 'android:networkSecurityConfig', '@xml/network_security_config')
           text = set_app_attr(text, 'android:hardwareAccelerated', 'true')
-          # extractNativeLibs=true ensures clean installation on Android 5.1 (API 22) as well as 6-15+
-          text = set_app_attr(text, 'android:extractNativeLibs', 'true')
+          # useLegacyPackaging = true in build.gradle.kts automatically emits extractNativeLibs="true"
           # On API 24+, networkSecurityConfig overrides usesCleartextTraffic (restricting cleartext
           # strictly to 127.0.0.1/localhost). Setting true here keeps loopback working on API 22-23.
           text = set_app_attr(text, 'android:usesCleartextTraffic', 'true')
