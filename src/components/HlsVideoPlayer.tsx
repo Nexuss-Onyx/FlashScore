@@ -106,16 +106,19 @@ function extractClearKeyMap(drm?: MatchVideoDrmConfig | null): Record<string, st
   return map;
 }
 
-function extractCricifyProxyHeaderParam(srcUrl: string): string {
+function extractCricifyProxyParams(srcUrl: string): { h: string; tokenApi: string } {
   try {
     const u = new URL(srcUrl, window.location.origin);
     if (u.pathname.includes('/api/cricify/hls')) {
-      return u.searchParams.get('h') || '';
+      return {
+        h: u.searchParams.get('h') || '',
+        tokenApi: u.searchParams.get('tokenApi') || '',
+      };
     }
   } catch {
     // ignore invalid URL
   }
-  return '';
+  return { h: '', tokenApi: '' };
 }
 
 function isLikelyDashSource(
@@ -280,7 +283,7 @@ export function HlsVideoPlayer({
 
       if (useDash) {
         const clearKeys = extractClearKeyMap(drm);
-        const headerParam = extractCricifyProxyHeaderParam(resolvedSrc);
+        const { h: headerParam, tokenApi: tokenApiParam } = extractCricifyProxyParams(resolvedSrc);
 
         if (drm && drm.scheme !== 'clearkey') {
           reportPlaybackError('Protected stream — try next feed.');
@@ -313,7 +316,7 @@ export function HlsVideoPlayer({
                 ) {
                   return `${proxyOrigin}/api/cricify/hls?url=${encodeURIComponent(uri)}${
                     headerParam ? `&h=${encodeURIComponent(headerParam)}` : ''
-                  }`;
+                  }${tokenApiParam ? `&tokenApi=${encodeURIComponent(tokenApiParam)}` : ''}`;
                 }
                 return uri;
               });
@@ -328,11 +331,11 @@ export function HlsVideoPlayer({
               bufferingGoal: 24,
               rebufferingGoal: 3,
               retryParameters: {
-                maxAttempts: 2,
+                maxAttempts: 3,
                 baseDelay: 700,
                 backoffFactor: 1.5,
                 fuzzFactor: 0.2,
-                timeout: 10000,
+                timeout: 12000,
               },
             },
             abr: {
@@ -437,8 +440,11 @@ export function HlsVideoPlayer({
             abrEwmaDefaultEstimate: 2_800_000,
             abrBandWidthFactor: 0.9,
             abrBandWidthUpFactor: 0.75,
-            fragLoadingTimeOut: 9000,
-            manifestLoadingTimeOut: 9000,
+            fragLoadingTimeOut: 14000,
+            manifestLoadingTimeOut: 14000,
+            fragLoadingMaxRetry: 4,
+            manifestLoadingMaxRetry: 3,
+            levelLoadingMaxRetry: 3,
           });
 
           hlsRef.current = hls;

@@ -11,7 +11,21 @@ import type { CricifyBootstrapData, CricifyRemoteConfig } from './types.ts';
 
 export const DEFAULT_CRICIFY_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
-export const FALLBACK_CRICIFY_BASE_URL = 'https://rtstv.xyz';
+export const FALLBACK_CRICIFY_BASE_URL = 'https://cfyksbdkh144.top';
+export const FALLBACK_CRICIFY_BASE_URLS: readonly string[] = [
+  'https://cfyksbdkh144.top',
+];
+
+const FALLBACK_TTL_MS = 15_000;
+const MAX_RC_PERSIST_AGE_MS = 7 * 24 * 60 * 60_000;
+
+export interface CricifyConfigStorage {
+  getItem: (key: string) => string | null;
+  setItem: (key: string, value: string) => void;
+  removeItem?: (key: string) => void;
+}
+
+const DEFAULT_CONFIG_STORAGE_KEY = 'flashscore_cricify_cfg_v1';
 
 // Public Android Firebase client configuration extracted from APK resources.arsc
 const FIREBASE_PROJECT_ID = 'cfynewtv';
@@ -24,6 +38,17 @@ const QUOTED_ISO_RE = /'([A-Za-z]{2})'/g;
 
 export function stripTrailingSlashes(url: string): string {
   return (url || '').trim().replace(/\/+$/, '');
+}
+
+export function isValidHttpBaseUrl(url: string): boolean {
+  const clean = stripTrailingSlashes(url);
+  if (!clean || clean.length > 512) return false;
+  try {
+    const parsed = new URL(clean);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
 }
 
 function getFirebaseApiKey(): string {
@@ -122,17 +147,26 @@ export function normalizeOutgoingUserAgent(
 export interface CricifyConfigManagerOptions {
   countryCode?: string;
   ttlMs?: number;
+  fallbackTtlMs?: number;
   fetchFn?: typeof fetch;
   lookupFn?: LookupAllFn;
+  storage?: CricifyConfigStorage;
+  storageKey?: string;
+  fallbackBaseUrls?: readonly string[];
 }
 
 export class CricifyConfigManager {
   private readonly countryCode: string;
   private readonly ttlMs: number;
+  private readonly fallbackTtlMs: number;
   private readonly fetchFn: typeof fetch;
   private readonly lookupFn?: LookupAllFn;
+  private readonly storage?: CricifyConfigStorage;
+  private readonly storageKey: string;
+  private readonly fallbackBaseUrls: readonly string[];
 
   private cached: { config: CricifyRemoteConfig; expiresAt: number } | null = null;
+  private persistedLastGood: CricifyRemoteConfig | null = null;
   private inflight: Promise<CricifyRemoteConfig> | null = null;
 
   constructor(options: CricifyConfigManagerOptions = {}) {
@@ -144,8 +178,108 @@ export class CricifyConfigManager {
       .trim()
       .toUpperCase();
     this.ttlMs = options.ttlMs ?? 15 * 60_000;
+    this.fallbackTtlMs = options.fallbackTtlMs ?? FALLBACK_TTL_MS;
     this.fetchFn = options.fetchFn ?? fetch;
     this.lookupFn = options.lookupFn;
+    this.storage = options.storage;
+    this.storageKey = options.storageKey ?? DEFAULT_CONFIG_STORAGE_KEY;
+    this.fallbackBaseUrls = options.fallbackBaseUrls ?? FALLBACK_CRICIFY_BASE_URLS;
+    this.persistedLastGood = this.readPersistedConfig();
+  }
+
+  private readPersistedConfig(): CricifyRemoteConfig | null {
+    if (!this.storage) return null;
+    try {
+      const raw = this.storage.getItem(this.storageKey);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Partial<CricifyRemoteConfig> & { savedAt?: number };
+      if (!parsed || typeof parsed !== 'object') return null;
+      if (typeof parsed.savedAt === 'number' && Date.now() - parsed.savedAt > MAX_RC_PERSIST_AGE_MS) {
+        return null;
+      }
+      if (!parsed.cricApi2 || !isValidHttpBaseUrl(parsed.cricApi2)) return null;
+      return {
+        cricApi2: stripTrailingSlashes(parsed.cricApi2),
+        cricApi1: parsed.cricApi1 && isValidHttpBaseUrl(parsed.cricApi1)
+          ? stripTrailingSlashes(parsed.cricApi1)
+          : null,
+        userAgent: typeof parsed.userAgent === 'string' && parsed.userAgent.trim()
+          ? parsed.userAgent.trim()
+          : DEFAULT_CRICIFY_USER_AGENT,
+        r2ConfigUrls: Array.isArray(parsed.r2ConfigUrls)
+          ? parsed.r2ConfigUrls.filter((u): u is string => typeof u === 'string' && isValidHttpBaseUrl(u))
+          : [],
+        countryCode: typeof parsed.countryCode === 'string' ? parsed.countryCode : this.countryCode,
+        source: parsed.source === 'r2_config' || parsed.source === 'firebase_rc' || parsed.source === 'env'
+          ? parsed.source
+          : 'fallback',
+        fetchedAt: typeof parsed.fetchedAt === 'string' ? parsed.fetchedAt : new Date().toISOString(),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private persistConfig(config: CricifyRemoteConfig): void {
+    if (!this.storage || config.source === 'fallback') return;
+    if (!isValidHttpBaseUrl(config.cricApi2)) return;
+    this.persistedLastGood = config;
+    try {
+      this.storage.setItem(
+        this.storageKey,
+        JSON.stringify({ ...config, savedAt: Date.now() })
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  recordWorkingBase(baseUrl: string): void {
+    const clean = stripTrailingSlashes(baseUrl);
+    if (!isValidHttpBaseUrl(clean)) return;
+    const baseCfg = this.cached?.config ?? this.persistedLastGood;
+    const updated: CricifyRemoteConfig = {
+      cricApi2: clean,
+      cricApi1:
+        baseCfg?.cricApi1 && stripTrailingSlashes(baseCfg.cricApi1) !== clean
+          ? stripTrailingSlashes(baseCfg.cricApi1)
+          : baseCfg?.cricApi2 && stripTrailingSlashes(baseCfg.cricApi2) !== clean
+            ? stripTrailingSlashes(baseCfg.cricApi2)
+            : null,
+      userAgent: baseCfg?.userAgent || DEFAULT_CRICIFY_USER_AGENT,
+      r2ConfigUrls: baseCfg?.r2ConfigUrls || [],
+      countryCode: this.countryCode,
+      source: baseCfg?.source === 'r2_config' || baseCfg?.source === 'env'
+        ? baseCfg.source
+        : 'firebase_rc',
+      fetchedAt: new Date().toISOString(),
+    };
+    this.cached = { config: updated, expiresAt: Date.now() + this.ttlMs };
+    this.persistConfig(updated);
+  }
+
+  getCandidateBases(config: CricifyRemoteConfig): string[] {
+    const raw = [
+      config.cricApi2,
+      config.cricApi1,
+      this.persistedLastGood?.cricApi2,
+      this.persistedLastGood?.cricApi1,
+      ...this.fallbackBaseUrls,
+    ];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const candidate of raw) {
+      if (!candidate) continue;
+      const clean = stripTrailingSlashes(candidate);
+      if (!isValidHttpBaseUrl(clean) || seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+    }
+    return out;
+  }
+
+  invalidate(): void {
+    this.cached = null;
   }
 
   async getConfig(force = false): Promise<CricifyRemoteConfig> {
@@ -160,7 +294,9 @@ export class CricifyConfigManager {
 
     const promise = this.loadConfig()
       .then((config) => {
-        this.cached = { config, expiresAt: Date.now() + this.ttlMs };
+        const effectiveTtl = config.source === 'fallback' ? this.fallbackTtlMs : this.ttlMs;
+        this.cached = { config, expiresAt: Date.now() + effectiveTtl };
+        this.persistConfig(config);
         return config;
       })
       .finally(() => {
@@ -189,10 +325,11 @@ export class CricifyConfigManager {
     const envBase = stripTrailingSlashes(readEnv('CRICIFY_API_BASE') || '');
     const envUa = (readEnv('CRICIFY_USER_AGENT') || '').trim();
 
-    if (envBase) {
+    if (envBase && isValidHttpBaseUrl(envBase)) {
+      const envSecondary = stripTrailingSlashes(readEnv('CRICIFY_API_SECONDARY') || '');
       return {
         cricApi2: envBase,
-        cricApi1: stripTrailingSlashes(readEnv('CRICIFY_API_SECONDARY') || '') || null,
+        cricApi1: envSecondary && isValidHttpBaseUrl(envSecondary) ? envSecondary : null,
         userAgent: envUa || DEFAULT_CRICIFY_USER_AGENT,
         r2ConfigUrls: [],
         countryCode: this.countryCode,
@@ -221,7 +358,7 @@ export class CricifyConfigManager {
     const r2ConfigUrls = r2Raw
       .split(',')
       .map((s) => s.trim())
-      .filter((s) => /^https?:\/\//i.test(s));
+      .filter((s) => isValidHttpBaseUrl(s));
 
     // Lzy.b/a: attempt r2_config_urls fallback/override blob with Baker.merge
     if (r2ConfigUrls.length > 0) {
@@ -236,10 +373,11 @@ export class CricifyConfigManager {
         const r2Ua =
           evaluateRemoteConfigParam(r2Json, 'userAgent', this.countryCode) || '';
 
-        if (r2Api2) {
+        if (r2Api2 && isValidHttpBaseUrl(r2Api2)) {
           return {
             cricApi2: r2Api2,
-            cricApi1: r2Api1 || rcCricApi1 || null,
+            cricApi1: (r2Api1 && isValidHttpBaseUrl(r2Api1) ? r2Api1 : null)
+              || (rcCricApi1 && isValidHttpBaseUrl(rcCricApi1) ? rcCricApi1 : null),
             userAgent: envUa || r2Ua || rcUserAgent || DEFAULT_CRICIFY_USER_AGENT,
             r2ConfigUrls,
             countryCode: this.countryCode,
@@ -250,10 +388,10 @@ export class CricifyConfigManager {
       }
     }
 
-    if (rcCricApi2) {
+    if (rcCricApi2 && isValidHttpBaseUrl(rcCricApi2)) {
       return {
         cricApi2: rcCricApi2,
-        cricApi1: rcCricApi1 || null,
+        cricApi1: rcCricApi1 && isValidHttpBaseUrl(rcCricApi1) ? rcCricApi1 : null,
         userAgent: envUa || rcUserAgent || DEFAULT_CRICIFY_USER_AGENT,
         r2ConfigUrls,
         countryCode: this.countryCode,
@@ -262,16 +400,25 @@ export class CricifyConfigManager {
       };
     }
 
-    if (this.cached?.config?.cricApi2) {
+    if (this.cached?.config?.cricApi2 && isValidHttpBaseUrl(this.cached.config.cricApi2)) {
       return {
         ...this.cached.config,
+        source: 'fallback',
+        fetchedAt,
+      };
+    }
+
+    if (this.persistedLastGood?.cricApi2 && isValidHttpBaseUrl(this.persistedLastGood.cricApi2)) {
+      return {
+        ...this.persistedLastGood,
+        source: 'fallback',
         fetchedAt,
       };
     }
 
     return {
-      cricApi2: FALLBACK_CRICIFY_BASE_URL,
-      cricApi1: null,
+      cricApi2: this.fallbackBaseUrls[0] || FALLBACK_CRICIFY_BASE_URL,
+      cricApi1: this.fallbackBaseUrls[1] || null,
       userAgent: envUa || DEFAULT_CRICIFY_USER_AGENT,
       r2ConfigUrls,
       countryCode: this.countryCode,
@@ -280,16 +427,40 @@ export class CricifyConfigManager {
     };
   }
 
+  private async fetchWithRetry(
+    url: string,
+    init: RequestInit & { timeoutMs: number },
+    retries = 1
+  ): Promise<Response> {
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        const res = await safeFetch(url, {
+          ...init,
+          fetchFn: this.fetchFn,
+          lookupFn: this.lookupFn,
+        });
+        if (res.ok || (res.status < 500 && res.status !== 429) || attempt === retries) {
+          return res;
+        }
+        lastError = new Error(`HTTP ${res.status}`);
+      } catch (err) {
+        lastError = err;
+        if (attempt === retries) throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 350 * (attempt + 1)));
+    }
+    throw lastError instanceof Error ? lastError : new Error('Request failed');
+  }
+
   private async fetchFirebaseRemoteConfig(): Promise<Record<string, unknown>> {
     const apiKey = getFirebaseApiKey();
     const fid = generateFirebaseFid();
 
     const installUrl = `https://firebaseinstallations.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/installations`;
-    const installRes = await safeFetch(installUrl, {
+    const installRes = await this.fetchWithRetry(installUrl, {
       method: 'POST',
-      timeoutMs: 4_000,
-      fetchFn: this.fetchFn,
-      lookupFn: this.lookupFn,
+      timeoutMs: 7_500,
       headers: {
         'Content-Type': 'application/json',
         'x-goog-api-key': apiKey,
@@ -315,11 +486,9 @@ export class CricifyConfigManager {
     }
 
     const rcUrl = `https://firebaseremoteconfig.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/namespaces/firebase:fetch`;
-    const rcRes = await safeFetch(rcUrl, {
+    const rcRes = await this.fetchWithRetry(rcUrl, {
       method: 'POST',
-      timeoutMs: 4_000,
-      fetchFn: this.fetchFn,
-      lookupFn: this.lookupFn,
+      timeoutMs: 7_500,
       headers: {
         'Content-Type': 'application/json',
         'x-goog-api-key': apiKey,
@@ -348,7 +517,7 @@ export class CricifyConfigManager {
     candidateUrl: string
   ): Promise<Record<string, unknown>> {
     const res = await safeFetch(candidateUrl, {
-      timeoutMs: 4_000,
+      timeoutMs: 6_000,
       fetchFn: this.fetchFn,
       lookupFn: this.lookupFn,
       headers: {

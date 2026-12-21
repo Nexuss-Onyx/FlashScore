@@ -56,6 +56,7 @@ import {
 } from './football.ts';
 import { CircuitBreaker, CircuitOpenError, classifyHost } from './resilience.ts';
 import { CricifyClient, isValidCricifySlug } from './cricify/client.ts';
+import type { CricifyConfigStorage } from './cricify/config.ts';
 import {
   matchCricifyChannels,
   matchCricifyEvents,
@@ -311,15 +312,43 @@ export function installAndroidApiBridge(options?: InstallAndroidBridgeOptions): 
 
   // Routes external fetches through Rust Tauri IPC (`native_http_fetch`, rustls TLS, real DNS SSRF guard)
   // with transparent fallback to Axum HTTP `/__native/fetch` when loaded directly from loopback HTML.
+  const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+
+  const attachFinalUrl = (res: Response, finalUrl?: string): Response => {
+    if (finalUrl && /^https?:\/\//i.test(finalUrl)) {
+      try {
+        Object.defineProperty(res, 'url', {
+          value: finalUrl,
+          configurable: true,
+        });
+      } catch {
+        // ignore non-configurable url property
+      }
+    }
+    return res;
+  };
+
   const nativeFetch: typeof fetch = async (input, init) => {
     const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     const method = (init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
     const headersObj: Record<string, string> = {};
     const srcHeaders = init?.headers ?? (input instanceof Request ? input.headers : undefined);
     if (srcHeaders) {
-      new Headers(srcHeaders).forEach((v, k) => {
-        headersObj[k] = v;
-      });
+      try {
+        new Headers(srcHeaders).forEach((v, k) => {
+          headersObj[k] = v;
+        });
+      } catch {
+        if (Array.isArray(srcHeaders)) {
+          for (const [k, v] of srcHeaders) {
+            if (k && v) headersObj[String(k)] = String(v);
+          }
+        } else if (typeof srcHeaders === 'object') {
+          for (const [k, v] of Object.entries(srcHeaders as Record<string, unknown>)) {
+            if (k && typeof v === 'string') headersObj[k] = v;
+          }
+        }
+      }
     }
     let bodyStr: string | undefined;
     if (typeof init?.body === 'string') {
@@ -339,6 +368,7 @@ export function installAndroidApiBridge(options?: InstallAndroidBridgeOptions): 
       interface IpcFetchResp {
         status: number;
         contentType: string;
+        finalUrl?: string;
         bodyBase64: string;
       }
 
@@ -347,7 +377,7 @@ export function installAndroidApiBridge(options?: InstallAndroidBridgeOptions): 
         method,
         headers: headersObj,
         body: bodyStr ?? null,
-        timeoutMs: 10500,
+        timeoutMs: 18000,
       });
 
       const resp = await (signal
@@ -367,16 +397,23 @@ export function installAndroidApiBridge(options?: InstallAndroidBridgeOptions): 
           })
         : ipcCall);
 
-      const bytes = decodeBase64ToBytes(resp.bodyBase64);
-      const copy = new Uint8Array(bytes.byteLength);
-      copy.set(bytes);
-      return new Response(copy.buffer, {
+      const isNullBody = NULL_BODY_STATUSES.has(resp.status);
+      const bodyInit: BodyInit | null = isNullBody
+        ? null
+        : (() => {
+            const bytes = decodeBase64ToBytes(resp.bodyBase64);
+            const copy = new Uint8Array(bytes.byteLength);
+            copy.set(bytes);
+            return copy.buffer;
+          })();
+      const response = new Response(bodyInit, {
         status: resp.status,
-        headers: resp.contentType ? { 'Content-Type': resp.contentType } : undefined,
+        headers: resp.contentType && !isNullBody ? { 'Content-Type': resp.contentType } : undefined,
       });
+      return attachFinalUrl(response, resp.finalUrl || urlStr);
     }
 
-    return rawFetch(`${cfg.base}/__native/fetch`, {
+    const httpResp = await rawFetch(`${cfg.base}/__native/fetch`, {
       method: 'POST',
       signal,
       headers: {
@@ -388,12 +425,96 @@ export function installAndroidApiBridge(options?: InstallAndroidBridgeOptions): 
         method,
         headers: headersObj,
         body: bodyStr,
-        timeoutMs: 10500,
+        timeoutMs: 18000,
       }),
     });
+    const finalUrlHdr = httpResp.headers.get('x-flashscore-final-url') || urlStr;
+    return attachFinalUrl(httpResp, finalUrlHdr);
   };
 
-  const cricifyClient = new CricifyClient({ fetchFn: nativeFetch });
+  const CRICIFY_DIR_STORAGE_KEY = 'flashscore_cricify_dir_v1';
+  const cricifyConfigStorage: CricifyConfigStorage = {
+    getItem: (key) => {
+      try {
+        return typeof window.localStorage !== 'undefined' ? window.localStorage.getItem(key) : null;
+      } catch {
+        return null;
+      }
+    },
+    setItem: (key, value) => {
+      try {
+        if (typeof window.localStorage !== 'undefined') window.localStorage.setItem(key, value);
+      } catch {
+        // ignore quota errors
+      }
+    },
+    removeItem: (key) => {
+      try {
+        if (typeof window.localStorage !== 'undefined') window.localStorage.removeItem(key);
+      } catch {
+        // ignore storage errors
+      }
+    },
+  };
+
+  const cricifyClient = new CricifyClient({
+    fetchFn: nativeFetch,
+    storage: cricifyConfigStorage,
+  });
+
+  // Hydrate last-good Cricify directory from localStorage so Android renders immediately on cold boot
+  const persistCricifyDirSnapshot = (patch: {
+    cats?: unknown;
+    eventCats?: unknown;
+    liveEvents?: unknown;
+    channels?: Record<string, unknown>;
+  }) => {
+    try {
+      const raw = cricifyConfigStorage.getItem(CRICIFY_DIR_STORAGE_KEY);
+      const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      const nextChannels = {
+        ...((parsed.channels && typeof parsed.channels === 'object' ? parsed.channels : {}) as Record<string, unknown>),
+        ...(patch.channels || {}),
+      };
+      const next = {
+        cats: patch.cats ?? parsed.cats,
+        eventCats: patch.eventCats ?? parsed.eventCats,
+        liveEvents: patch.liveEvents ?? parsed.liveEvents,
+        channels: nextChannels,
+        savedAt: Date.now(),
+      };
+      cricifyConfigStorage.setItem(CRICIFY_DIR_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  try {
+    const rawDir = cricifyConfigStorage.getItem(CRICIFY_DIR_STORAGE_KEY);
+    if (rawDir) {
+      const snap = JSON.parse(rawDir) as {
+        cats?: unknown[];
+        eventCats?: unknown[];
+        liveEvents?: unknown[];
+        channels?: Record<string, unknown[]>;
+        savedAt?: number;
+      };
+      if (snap && typeof snap === 'object' && (!snap.savedAt || Date.now() - snap.savedAt < 7 * 24 * 3600_000)) {
+        if (Array.isArray(snap.cats) && snap.cats.length > 0) cricifyClient.hydrateLastGood('cats', snap.cats);
+        if (Array.isArray(snap.eventCats) && snap.eventCats.length > 0) cricifyClient.hydrateLastGood('eventCats', snap.eventCats);
+        if (Array.isArray(snap.liveEvents) && snap.liveEvents.length > 0) cricifyClient.hydrateLastGood('live_events', snap.liveEvents);
+        if (snap.channels && typeof snap.channels === 'object') {
+          for (const [slug, list] of Object.entries(snap.channels)) {
+            if (Array.isArray(list) && list.length > 0) {
+              cricifyClient.hydrateLastGood(`cat_channels:${slug}`, list);
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore corrupt cache
+  }
 
   function trimCache() {
     if (cache.size <= MAX_CACHE_ENTRIES) return;
@@ -844,6 +965,8 @@ export function installAndroidApiBridge(options?: InstallAndroidBridgeOptions): 
       bbcUrnCache.clear();
       photoCache.clear();
       breaker.reset();
+      cricifyClient.invalidateConfig();
+      cricifyConfigStorage.removeItem?.(CRICIFY_DIR_STORAGE_KEY);
       if (isTauriRuntime() || customInvokeFn) {
         await invokeTauri('clear_android_cache').catch(() => {});
         return jsonResponse({ ok: true });
@@ -1335,25 +1458,60 @@ export function installAndroidApiBridge(options?: InstallAndroidBridgeOptions): 
     if (pathname === '/api/cricify/categories') {
       try {
         const categories = await cricifyClient.getCategories(forceFresh);
-        return jsonResponse({ categories, total: categories.length, updatedAt: new Date().toISOString() });
-      } catch { return jsonResponse({ error: 'Unable to load Cricify categories.' }, 502); }
+        if (categories.length > 0) persistCricifyDirSnapshot({ cats: categories });
+        return jsonResponse({
+          categories,
+          rawCategories: categories,
+          total: categories.length,
+          updatedAt: new Date().toISOString(),
+        });
+      } catch (err) {
+        return jsonResponse(
+          { error: err instanceof Error ? err.message : 'Unable to load Cricify categories.' },
+          502
+        );
+      }
     }
     if (pathname === '/api/cricify/events') {
       try {
         const cat = (q.get('cat') || '').trim() || undefined;
-        const [eventCats, events] = await Promise.all([
+        const [evCatsRes, evRes] = await Promise.allSettled([
           cricifyClient.getEventCategories(forceFresh),
           cricifyClient.getLiveEvents(cat, forceFresh),
         ]);
+        if (evCatsRes.status === 'rejected' && evRes.status === 'rejected') {
+          throw evRes.reason || evCatsRes.reason;
+        }
+        const eventCats = evCatsRes.status === 'fulfilled' ? evCatsRes.value : [];
+        const events = evRes.status === 'fulfilled' ? evRes.value : [];
+        if (eventCats.length > 0 || (!cat && events.length > 0)) {
+          persistCricifyDirSnapshot({
+            eventCats: eventCats.length > 0 ? eventCats : undefined,
+            liveEvents: !cat && events.length > 0 ? events : undefined,
+          });
+        }
         return jsonResponse({ eventCats, events, total: events.length, updatedAt: new Date().toISOString() });
-      } catch { return jsonResponse({ error: 'Unable to load Cricify events.' }, 502); }
+      } catch (err) {
+        return jsonResponse(
+          { error: err instanceof Error ? err.message : 'Unable to load Cricify events.' },
+          502
+        );
+      }
     }
     if (pathname === '/api/cricify/channels') {
       try {
         const cat = (q.get('cat') || 'sports').trim() || 'sports';
         const channels = await cricifyClient.getChannelsByCategory(cat, forceFresh);
+        if (channels.length > 0) {
+          persistCricifyDirSnapshot({ channels: { [cat.toLowerCase().replace(/\s+/g, '-')]: channels } });
+        }
         return jsonResponse({ category: cat, channels, total: channels.length, updatedAt: new Date().toISOString() });
-      } catch { return jsonResponse({ error: 'Unable to load Cricify channels.' }, 502); }
+      } catch (err) {
+        return jsonResponse(
+          { error: err instanceof Error ? err.message : 'Unable to load Cricify channels.' },
+          502
+        );
+      }
     }
     const chParams = matchRouteParams('/api/cricify/channel/:slug', pathname);
     if (chParams) {

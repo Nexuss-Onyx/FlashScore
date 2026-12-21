@@ -214,7 +214,8 @@ export default function App() {
   const cricifyEventsRef = useRef(cricifyEvents);
   cricifyEventsRef.current = cricifyEvents;
   const cricifyMetaLoadedRef = useRef<boolean>(false);
-  const cricifyInFlightRef = useRef<boolean>(false);
+  const cricifyInFlightRef = useRef<Set<string>>(new Set());
+  const cricifyRetryTimerRef = useRef<number | null>(null);
   const detailCacheRef = useRef<Map<string, MatchDetailPayload>>(new Map());
   const prefetchingRef = useRef<Set<string>>(new Set());
   const scoresInFlightRef = useRef<boolean>(false);
@@ -739,30 +740,42 @@ export default function App() {
 
   const fetchCricifyDirectory = useCallback(
     async (catSlug: string, forceFresh = false, silent = false) => {
-      if (cricifyInFlightRef.current && !forceFresh) return;
       const existing = cricifyChannelsByCatRef.current[catSlug];
       if (!forceFresh && existing && existing.length > 0 && cricifyMetaLoadedRef.current) {
         return;
       }
+      if (cricifyInFlightRef.current.has(catSlug) && !forceFresh) {
+        if (!silent && (!existing || existing.length === 0)) {
+          setCricifyDirectoryLoading(true);
+        }
+        return;
+      }
 
-      cricifyInFlightRef.current = true;
+      cricifyInFlightRef.current.add(catSlug);
       if (!silent && (!existing || existing.length === 0)) {
         setCricifyDirectoryLoading(true);
       }
-      setCricifyDirectoryError(null);
+      if (!silent) {
+        setCricifyDirectoryError(null);
+      }
 
+      let failedChannels = false;
       try {
         const channelsUrl = `/api/cricify/channels?cat=${encodeURIComponent(catSlug)}${forceFresh ? '&fresh=1' : ''}`;
         const needMeta = forceFresh || !cricifyMetaLoadedRef.current;
 
-        const [chRes, evRes, catRes] = await Promise.all([
+        const [chSettled, evSettled, catSettled] = await Promise.allSettled([
           fetch(channelsUrl),
           needMeta ? fetch(`/api/cricify/events${forceFresh ? '?fresh=1' : ''}`) : Promise.resolve(null),
           needMeta ? fetch(`/api/cricify/categories${forceFresh ? '?fresh=1' : ''}`) : Promise.resolve(null),
         ]);
 
+        const chRes = chSettled.status === 'fulfilled' ? chSettled.value : null;
+        const evRes = evSettled.status === 'fulfilled' ? evSettled.value : null;
+        const catRes = catSettled.status === 'fulfilled' ? catSettled.value : null;
+
         let gotChannels = false;
-        if (chRes.ok) {
+        if (chRes && chRes.ok) {
           const chData = (await chRes.json()) as { channels?: CricifyChannelSummary[] };
           if (Array.isArray(chData.channels)) {
             gotChannels = chData.channels.length > 0 || gotChannels;
@@ -771,6 +784,8 @@ export default function App() {
               [catSlug]: chData.channels || [],
             }));
           }
+        } else {
+          failedChannels = true;
         }
 
         if (evRes && evRes.ok) {
@@ -796,18 +811,28 @@ export default function App() {
           cricifyMetaLoadedRef.current = true;
         }
 
-        if (!chRes.ok && (!existing || existing.length === 0)) {
+        if (failedChannels && (!existing || existing.length === 0)) {
           setCricifyDirectoryError('Unable to load live channels.');
         } else if (gotChannels || (existing && existing.length > 0)) {
           setCricifyDirectoryError(null);
         }
       } catch {
+        failedChannels = true;
         if (!silent && (!existing || existing.length === 0)) {
           setCricifyDirectoryError('Unable to load live channels.');
         }
       } finally {
-        cricifyInFlightRef.current = false;
-        setCricifyDirectoryLoading(false);
+        cricifyInFlightRef.current.delete(catSlug);
+        if (!silent || cricifyInFlightRef.current.size === 0) {
+          setCricifyDirectoryLoading(false);
+        }
+        if (failedChannels && !silent && (!existing || existing.length === 0)) {
+          if (cricifyRetryTimerRef.current) window.clearTimeout(cricifyRetryTimerRef.current);
+          cricifyRetryTimerRef.current = window.setTimeout(() => {
+            cricifyRetryTimerRef.current = null;
+            void fetchCricifyDirectory(catSlug, true, true);
+          }, 3000);
+        }
       }
     },
     []

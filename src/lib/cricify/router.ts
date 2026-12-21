@@ -99,6 +99,7 @@ export function createCricifyRouter(client = new CricifyClient()): Router {
       res.setHeader('Cache-Control', 'public, max-age=60');
       res.json({
         categories,
+        rawCategories: categories,
         total: categories.length,
         updatedAt: new Date().toISOString(),
       });
@@ -507,6 +508,43 @@ export function createCricifyRouter(client = new CricifyClient()): Router {
 
       if (shouldInspectDecoy) {
         const rawBuf = Buffer.from(await upstream.arrayBuffer());
+        const headText = rawBuf
+          .subarray(0, Math.min(rawBuf.length, 512))
+          .toString('utf8')
+          .trimStart();
+        const headLower = headText.toLowerCase();
+
+        if (headText.startsWith('#EXTM3U')) {
+          const text = rawBuf.toString('utf8');
+          const rewritten = rewriteCricifyHlsManifest(text, targetUsed, (nextUrl) =>
+            buildCricifyProxyUrl({
+              url: nextUrl,
+              headers: decodedHeaders,
+              tokenApi:
+                tokenApi &&
+                (nextUrl.toLowerCase().includes('.m3u8') ||
+                  nextUrl.toLowerCase().includes('.php'))
+                  ? tokenApi
+                  : undefined,
+            })
+          );
+          res.status(200);
+          res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          res.send(rewritten);
+          return;
+        }
+
+        if (headLower.startsWith('<mpd') || (headLower.startsWith('<?xml') && headLower.includes('<mpd'))) {
+          const mpdText = rawBuf.toString('utf8');
+          const rewrittenMpd = rewriteCricifyDashManifest(mpdText, targetUsed);
+          res.status(200);
+          res.setHeader('Content-Type', 'application/dash+xml; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          res.send(rewrittenMpd);
+          return;
+        }
+
         const cleaned = stripDecoyMediaHeader(rawBuf);
         const wasUnpacked = cleaned !== rawBuf && cleaned.length !== rawBuf.length;
 

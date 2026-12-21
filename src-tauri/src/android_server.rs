@@ -19,7 +19,7 @@ use tauri::{AppHandle, Manager};
 use tower_http::cors::CorsLayer;
 use url::Url;
 
-const MAX_REDIRECTS: usize = 5;
+const MAX_REDIRECTS: usize = 8;
 const MAX_DECOY_BYTES: usize = 8 * 1024 * 1024;
 const HLS_CACHE_TTL: Duration = Duration::from_millis(1200);
 const HLS_CACHE_MAX: usize = 32;
@@ -39,11 +39,23 @@ const ALLOWED_FORWARD_HEADERS: &[&str] = &[
     "x-goog-firebase-installations-auth",
     "x-android-package",
     "authorization",
+    "sec-ch-ua",
+    "sec-ch-ua-mobile",
+    "sec-ch-ua-platform",
+    "if-modified-since",
+    "if-none-match",
 ];
 
 struct CachedManifest {
     body: String,
     saved_at: Instant,
+}
+
+#[derive(Clone)]
+struct CachedToken {
+    token: String,
+    soft_expires_at: Instant,
+    hard_expires_at: Instant,
 }
 
 #[derive(Clone)]
@@ -54,6 +66,7 @@ pub struct AndroidState {
     pub base_url: String,
     started_at: Instant,
     hls_cache: Arc<Mutex<HashMap<String, CachedManifest>>>,
+    token_cache: Arc<Mutex<HashMap<String, CachedToken>>>,
 }
 
 #[derive(Clone)]
@@ -69,7 +82,20 @@ impl AndroidState {
         if let Ok(mut map) = self.hls_cache.lock() {
             map.clear();
         }
+        if let Ok(mut tmap) = self.token_cache.lock() {
+            tmap.clear();
+        }
     }
+}
+
+fn cors_error(status: StatusCode, msg: &'static str) -> Response {
+    Response::builder()
+        .status(status)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, "*")
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Body::from(msg))
+        .unwrap_or_else(|_| status.into_response())
 }
 
 fn make_token() -> String {
@@ -199,7 +225,7 @@ async fn send_safe_request(
     client: &reqwest::Client,
     method: Method,
     initial_url: &str,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     body: Option<String>,
     timeout: Duration,
 ) -> Result<(reqwest::Response, Url), (StatusCode, &'static str)> {
@@ -227,7 +253,14 @@ async fn send_safe_request(
             if let Some(loc) = resp.headers().get(reqwest::header::LOCATION) {
                 if let Ok(loc_str) = loc.to_str() {
                     if let Ok(next) = current_url.join(loc_str) {
-                        current_url = parse_and_verify_safe_url(next.as_str()).await?;
+                        let prev_origin = current_url.origin();
+                        let next_url = parse_and_verify_safe_url(next.as_str()).await?;
+                        if next_url.origin() != prev_origin {
+                            headers.remove(header::AUTHORIZATION);
+                            headers.remove(header::COOKIE);
+                            headers.remove(HeaderName::from_static("x-test"));
+                        }
+                        current_url = next_url;
                         if status == reqwest::StatusCode::SEE_OTHER
                             || ((status == reqwest::StatusCode::MOVED_PERMANENTLY
                                 || status == reqwest::StatusCode::FOUND)
@@ -299,8 +332,24 @@ fn rewrite_manifest(manifest: &str, base_url: &Url, proxy_fn: &dyn Fn(&str) -> S
     out
 }
 
+fn has_absolute_base_url(mpd: &str) -> bool {
+    let mut rest = mpd;
+    while let Some(pos) = rest.find("<BaseURL") {
+        let after_tag = &rest[pos + 8..];
+        let Some(gt) = after_tag.find('>') else {
+            break;
+        };
+        let value = after_tag[gt + 1..].trim_start();
+        if value.starts_with("http://") || value.starts_with("https://") {
+            return true;
+        }
+        rest = &after_tag[gt + 1..];
+    }
+    false
+}
+
 fn rewrite_dash_manifest(mpd: &str, resolved_url: &Url) -> String {
-    if mpd.contains("<BaseURL") && (mpd.contains("http://") || mpd.contains("https://")) {
+    if has_absolute_base_url(mpd) {
         return mpd.to_string();
     }
     let Ok(dir) = resolved_url.join("./") else {
@@ -445,6 +494,47 @@ fn extract_png_tiktik_raw(buf: &[u8]) -> Option<Vec<u8>> {
     Some(rgb[pstart..pstart + plen].to_vec())
 }
 
+fn is_non_ts_media_or_text(buf: &[u8]) -> bool {
+    if buf.len() >= 8 {
+        let b = &buf[4..8];
+        if b == b"ftyp"
+            || b == b"styp"
+            || b == b"moof"
+            || b == b"sidx"
+            || b == b"emsg"
+            || b == b"free"
+            || b == b"mdat"
+        {
+            return true;
+        }
+    }
+    if buf.len() >= 4 && buf[0] == 0x1a && buf[1] == 0x45 && buf[2] == 0xdf && buf[3] == 0xa3 {
+        return true;
+    }
+    let mut start = 0usize;
+    let max_ws = buf.len().min(32);
+    while start < max_ws && matches!(buf[start], b' ' | b'\t' | b'\r' | b'\n') {
+        start += 1;
+    }
+    if start < buf.len() {
+        if matches!(buf[start], b'{' | b'[') {
+            return true;
+        }
+        let end = buf.len().min(start + 16);
+        let head = String::from_utf8_lossy(&buf[start..end]).to_ascii_lowercase();
+        if head.starts_with("#extm3u")
+            || head.starts_with("<?xml")
+            || head.starts_with("<mpd")
+            || head.starts_with("<!doctype")
+            || head.starts_with("<html")
+            || head.starts_with("webvtt")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn strip_decoy_header(buf: Vec<u8>) -> (Vec<u8>, bool) {
     if buf.len() < 10 {
         return (buf, false);
@@ -513,9 +603,24 @@ fn strip_decoy_header(buf: Vec<u8>) -> (Vec<u8>, bool) {
         }
     }
 
+    if !is_webp && !is_png && is_non_ts_media_or_text(&buf) {
+        return (buf, false);
+    }
+
     if buf.len() >= 188 {
+        let require_three = buf.len() >= 377;
         for i in 0..=buf.len() - 188 {
-            if is_valid_ts_at(&buf, i) {
+            if buf[i] != 0x47 {
+                continue;
+            }
+            if require_three {
+                if i + 376 < buf.len() && buf[i + 188] == 0x47 && buf[i + 376] == 0x47 {
+                    if i == 0 {
+                        return (buf, false);
+                    }
+                    return (buf[i..].to_vec(), true);
+                }
+            } else if is_valid_ts_at(&buf, i) {
                 if i == 0 {
                     return (buf, false);
                 }
@@ -539,9 +644,7 @@ async fn api_health(State(st): State<AndroidState>) -> impl IntoResponse {
 }
 
 async fn api_clear_cache(State(st): State<AndroidState>) -> impl IntoResponse {
-    if let Ok(mut map) = st.hls_cache.lock() {
-        map.clear();
-    }
+    st.clear_hls_cache();
     Json(serde_json::json!({ "ok": true }))
 }
 
@@ -566,11 +669,11 @@ pub async fn execute_native_fetch(
     raw_headers: &HashMap<String, String>,
     body: Option<String>,
     timeout_ms: Option<u64>,
-) -> Result<(StatusCode, String, Vec<u8>), (StatusCode, &'static str)> {
+) -> Result<(StatusCode, String, String, Vec<u8>), (StatusCode, &'static str)> {
     let method = method_str
         .and_then(|m| Method::from_bytes(m.to_ascii_uppercase().as_bytes()).ok())
         .unwrap_or(Method::GET);
-    let timeout = Duration::from_millis(timeout_ms.unwrap_or(8000).clamp(500, 15_000));
+    let timeout = Duration::from_millis(timeout_ms.unwrap_or(10_000).clamp(500, 20_000));
     let mut headers = sanitize_headers(raw_headers);
     if !headers.contains_key(header::USER_AGENT) {
         headers.insert(
@@ -579,7 +682,7 @@ pub async fn execute_native_fetch(
         );
     }
 
-    let (resp, _) =
+    let (resp, resolved) =
         send_safe_request(&state.client, method, raw_url, headers, body, timeout).await?;
     let status =
         StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -589,11 +692,12 @@ pub async fn execute_native_fetch(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/octet-stream")
         .to_string();
+    let final_url = resolved.to_string();
     let bytes = resp
         .bytes()
         .await
         .map_err(|_| (StatusCode::BAD_GATEWAY, "Failed reading upstream body"))?;
-    Ok((status, ct, bytes.to_vec()))
+    Ok((status, ct, final_url, bytes.to_vec()))
 }
 
 async fn native_fetch(
@@ -619,13 +723,157 @@ async fn native_fetch(
     )
     .await
     {
-        Ok((status, ct, bytes)) => Response::builder()
-            .status(status)
-            .header(header::CONTENT_TYPE, ct)
-            .body(Body::from(bytes))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Ok((status, ct, final_url, bytes)) => {
+            let mut builder = Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, ct);
+            if let Ok(hv) = HeaderValue::from_str(&final_url) {
+                builder = builder.header(HeaderName::from_static("x-flashscore-final-url"), hv);
+            }
+            builder
+                .body(Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
         Err((code, msg)) => (code, msg).into_response(),
     }
+}
+
+fn build_token_cache_key(token_api: &str, headers: &HashMap<String, String>) -> String {
+    let mut pairs: Vec<String> = headers
+        .iter()
+        .map(|(k, v)| format!("{}={}", k.to_ascii_lowercase(), v))
+        .collect();
+    pairs.sort();
+    format!("{token_api}|{}", pairs.join("&"))
+}
+
+fn apply_token_to_url(raw_url: &str, token: &str) -> String {
+    let Ok(mut u) = Url::parse(raw_url) else {
+        return raw_url.to_string();
+    };
+    let existing: Vec<(String, String)> = u
+        .query_pairs()
+        .filter(|(k, _)| k != "t" && k != "_")
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    {
+        let mut qp = u.query_pairs_mut();
+        qp.clear();
+        for (k, v) in existing {
+            qp.append_pair(&k, &v);
+        }
+        qp.append_pair("t", token);
+        qp.append_pair("_", &now_ms.to_string());
+    }
+    u.to_string()
+}
+
+async fn fetch_cricify_token(
+    st: &AndroidState,
+    token_api: &str,
+    raw_headers: &HashMap<String, String>,
+    req_headers: &HeaderMap,
+    force_refresh: bool,
+) -> Result<String, (StatusCode, &'static str)> {
+    let key = build_token_cache_key(token_api, raw_headers);
+    let now = Instant::now();
+    let existing = st.token_cache.lock().ok().and_then(|m| m.get(&key).cloned());
+
+    if !force_refresh {
+        if let Some(ref entry) = existing {
+            if now < entry.soft_expires_at {
+                return Ok(entry.token.clone());
+            }
+        }
+    }
+
+    let fetched = async {
+        let (resp, _) = send_safe_request(
+            &st.client,
+            Method::GET,
+            token_api,
+            req_headers.clone(),
+            None,
+            Duration::from_secs(8),
+        )
+        .await?;
+        if !resp.status().is_success() {
+            return Err((StatusCode::BAD_GATEWAY, "Token API HTTP error"));
+        }
+        let text = resp
+            .text()
+            .await
+            .map_err(|_| (StatusCode::BAD_GATEWAY, "Token API read error"))?;
+        let val: serde_json::Value = serde_json::from_str(text.trim())
+            .map_err(|_| (StatusCode::BAD_GATEWAY, "Token API non-JSON response"))?;
+        let token = val
+            .get("token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or((StatusCode::BAD_GATEWAY, "Token API missing token field"))?
+            .to_string();
+        let ttl_sec = val
+            .get("ttl")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(120)
+            .clamp(20, 86_400);
+        let ts = Instant::now();
+        let entry = CachedToken {
+            token: token.clone(),
+            soft_expires_at: ts + Duration::from_secs(ttl_sec / 2),
+            hard_expires_at: ts + Duration::from_secs(ttl_sec.saturating_sub(2)),
+        };
+        if let Ok(mut map) = st.token_cache.lock() {
+            if map.len() > 64 {
+                map.clear();
+            }
+            map.insert(key.clone(), entry);
+        }
+        Ok(token)
+    }
+    .await;
+
+    match fetched {
+        Ok(tok) => Ok(tok),
+        Err(err) => {
+            if let Some(entry) = existing {
+                if Instant::now() < entry.hard_expires_at {
+                    return Ok(entry.token);
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+fn build_cricify_child_proxy_url(
+    base: &str,
+    target: &str,
+    encoded_blob: &str,
+    token_api: Option<&str>,
+) -> String {
+    let encoded_url =
+        url::form_urlencoded::byte_serialize(target.as_bytes()).collect::<String>();
+    let mut out = format!("{base}/api/cricify/hls?url={encoded_url}");
+    if !encoded_blob.is_empty() {
+        out.push_str("&h=");
+        out.push_str(encoded_blob);
+    }
+    if let Some(api) = token_api {
+        let lower = target.to_ascii_lowercase();
+        if !api.is_empty() && (lower.contains(".m3u8") || lower.contains(".php")) {
+            let encoded_api =
+                url::form_urlencoded::byte_serialize(api.as_bytes()).collect::<String>();
+            out.push_str("&tokenApi=");
+            out.push_str(&encoded_api);
+        }
+    }
+    out
 }
 
 async fn proxy_hls_common(
@@ -634,12 +882,15 @@ async fn proxy_hls_common(
     custom_headers: HashMap<String, String>,
     incoming_headers: HeaderMap,
     is_cricify: bool,
+    token_api: Option<String>,
 ) -> Response {
     if raw_url.is_empty() {
-        return (StatusCode::BAD_REQUEST, "Missing stream url").into_response();
+        return cors_error(StatusCode::BAD_REQUEST, "Missing stream url");
     }
 
     let has_range = incoming_headers.get(header::RANGE).is_some();
+    let active_token_api = token_api.filter(|s| !s.trim().is_empty());
+
     if !is_cricify && !has_range {
         if let Ok(map) = st.hls_cache.lock() {
             if let Some(hit) = map.get(&raw_url) {
@@ -647,6 +898,7 @@ async fn proxy_hls_common(
                     return Response::builder()
                         .status(StatusCode::OK)
                         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                        .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, "*")
                         .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl; charset=utf-8")
                         .header(header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")
                         .body(Body::from(hit.body.clone()))
@@ -672,23 +924,76 @@ async fn proxy_hls_common(
         }
     }
 
-    let (resp, resolved) = match send_safe_request(
+    let mut fetch_url = raw_url.clone();
+    if let Some(ref api) = active_token_api {
+        match fetch_cricify_token(&st, api, &custom_headers, &headers, false).await {
+            Ok(tok) => fetch_url = apply_token_to_url(&raw_url, &tok),
+            Err((code, msg)) => return cors_error(code, msg),
+        }
+    }
+
+    let mut upstream_res = send_safe_request(
         &st.client,
         Method::GET,
-        &raw_url,
-        headers,
+        &fetch_url,
+        headers.clone(),
         None,
-        Duration::from_secs(10),
+        Duration::from_secs(14),
     )
-    .await
-    {
-        Ok(ok) => ok,
-        Err((code, msg)) => return (code, msg).into_response(),
+    .await;
+
+    // One transient retry on network error or 502..=504
+    let should_retry_transient = match &upstream_res {
+        Err((code, _)) => *code == StatusCode::BAD_GATEWAY,
+        Ok((r, _)) => matches!(r.status().as_u16(), 502..=504),
     };
+    if should_retry_transient {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        upstream_res = send_safe_request(
+            &st.client,
+            Method::GET,
+            &fetch_url,
+            headers.clone(),
+            None,
+            Duration::from_secs(14),
+        )
+        .await;
+    }
+
+    let (mut resp, mut resolved) = match upstream_res {
+        Ok(ok) => ok,
+        Err((code, msg)) => return cors_error(code, msg),
+    };
+
+    // On 403 with tokenApi, invalidate token and retry once
+    if resp.status() == reqwest::StatusCode::FORBIDDEN {
+        if let Some(ref api) = active_token_api {
+            let key = build_token_cache_key(api, &custom_headers);
+            if let Ok(mut map) = st.token_cache.lock() {
+                map.remove(&key);
+            }
+            if let Ok(tok) = fetch_cricify_token(&st, api, &custom_headers, &headers, true).await {
+                let retry_url = apply_token_to_url(&raw_url, &tok);
+                if let Ok(ok) = send_safe_request(
+                    &st.client,
+                    Method::GET,
+                    &retry_url,
+                    headers.clone(),
+                    None,
+                    Duration::from_secs(14),
+                )
+                .await
+                {
+                    resp = ok.0;
+                    resolved = ok.1;
+                }
+            }
+        }
+    }
 
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     if !status.is_success() && status != StatusCode::PARTIAL_CONTENT {
-        return status.into_response();
+        return cors_error(status, "Upstream returned error status");
     }
 
     let ct = resp
@@ -701,26 +1006,20 @@ async fn proxy_hls_common(
     let is_playlist = path_lower.ends_with(".m3u8") || ct.contains("mpegurl");
     let is_dash = path_lower.ends_with(".mpd") || ct.contains("dash+xml");
 
-    if is_playlist {
-        let Ok(text) = resp.text().await else {
-            return (StatusCode::BAD_GATEWAY, "Manifest read error").into_response();
-        };
+    let send_hls_text = |text: String| -> Response {
         let encoded_blob = if is_cricify {
             encode_header_blob(&custom_headers)
         } else {
             String::new()
         };
         let base = st.base_url.as_str();
+        let token_ref = active_token_api.as_deref();
         let rewritten = rewrite_manifest(&text, &resolved, &|target| {
-            let encoded_url = url::form_urlencoded::byte_serialize(target.as_bytes())
-                .collect::<String>();
             if is_cricify {
-                if encoded_blob.is_empty() {
-                    format!("{base}/api/cricify/hls?url={encoded_url}")
-                } else {
-                    format!("{base}/api/cricify/hls?url={encoded_url}&h={encoded_blob}")
-                }
+                build_cricify_child_proxy_url(base, target, &encoded_blob, token_ref)
             } else {
+                let encoded_url =
+                    url::form_urlencoded::byte_serialize(target.as_bytes()).collect::<String>();
                 format!("{base}/api/hls?url={encoded_url}")
             }
         });
@@ -736,7 +1035,7 @@ async fn proxy_hls_common(
                     }
                 }
                 map.insert(
-                    raw_url,
+                    raw_url.clone(),
                     CachedManifest {
                         body: rewritten.clone(),
                         saved_at: Instant::now(),
@@ -744,23 +1043,32 @@ async fn proxy_hls_common(
                 );
             }
         }
-        return Response::builder()
+        Response::builder()
             .status(StatusCode::OK)
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, "*")
             .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl; charset=utf-8")
             .header(header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")
             .body(Body::from(rewritten))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    };
+
+    if is_playlist {
+        let Ok(text) = resp.text().await else {
+            return cors_error(StatusCode::BAD_GATEWAY, "Manifest read error");
+        };
+        return send_hls_text(text);
     }
 
     if is_dash {
         let Ok(text) = resp.text().await else {
-            return (StatusCode::BAD_GATEWAY, "DASH manifest read error").into_response();
+            return cors_error(StatusCode::BAD_GATEWAY, "DASH manifest read error");
         };
         let rewritten = rewrite_dash_manifest(&text, &resolved);
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, "*")
             .header(header::CONTENT_TYPE, "application/dash+xml; charset=utf-8")
             .header(header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")
             .body(Body::from(rewritten))
@@ -770,10 +1078,42 @@ async fn proxy_hls_common(
     let declared_len = resp.content_length();
     if is_cricify && declared_len.map(|n| n as usize <= MAX_DECOY_BYTES).unwrap_or(true) {
         let Ok(bytes) = resp.bytes().await else {
-            return (StatusCode::BAD_GATEWAY, "Segment read error").into_response();
+            return cors_error(StatusCode::BAD_GATEWAY, "Segment read error");
         };
-        let (cleaned, unpacked) = strip_decoy_header(bytes.to_vec());
-        let final_ct = if unpacked {
+        let raw_vec = bytes.to_vec();
+
+        // Sniff extensionless / mis-typed #EXTM3U or <MPD manifests
+        let sniff_len = raw_vec.len().min(512);
+        let sniff_text = String::from_utf8_lossy(&raw_vec[..sniff_len]);
+        let sniff_trimmed = sniff_text.trim_start();
+        let sniff_lower = sniff_trimmed.to_ascii_lowercase();
+        if sniff_trimmed.starts_with("#EXTM3U") {
+            let full_text = String::from_utf8_lossy(&raw_vec).into_owned();
+            return send_hls_text(full_text);
+        }
+        if sniff_lower.starts_with("<mpd")
+            || (sniff_lower.starts_with("<?xml") && sniff_lower.contains("<mpd"))
+        {
+            let full_text = String::from_utf8_lossy(&raw_vec).into_owned();
+            let rewritten = rewrite_dash_manifest(&full_text, &resolved);
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, "*")
+                .header(header::CONTENT_TYPE, "application/dash+xml; charset=utf-8")
+                .header(header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")
+                .body(Body::from(rewritten))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+
+        let (cleaned, unpacked) = strip_decoy_header(raw_vec);
+        let disguised_ts = unpacked
+            || (path_lower.ends_with(".ts")
+                && (ct.is_empty()
+                    || ct.starts_with("image/")
+                    || ct.contains("text/plain")
+                    || ct.contains("octet-stream")));
+        let final_ct = if disguised_ts {
             "video/mp2t".to_string()
         } else if !ct.is_empty() {
             ct
@@ -783,6 +1123,7 @@ async fn proxy_hls_common(
         return Response::builder()
             .status(status)
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, "*")
             .header(header::CONTENT_TYPE, final_ct)
             .header(header::CONTENT_LENGTH, cleaned.len().to_string())
             .header(header::CACHE_CONTROL, "public, max-age=20")
@@ -793,6 +1134,7 @@ async fn proxy_hls_common(
     let mut builder = Response::builder()
         .status(status)
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, "*")
         .header(header::CACHE_CONTROL, "public, max-age=20");
     if !ct.is_empty() {
         builder = builder.header(header::CONTENT_TYPE, ct);
@@ -824,7 +1166,7 @@ async fn api_hls(
     headers: HeaderMap,
 ) -> Response {
     let url = q.get("url").cloned().unwrap_or_default();
-    proxy_hls_common(st, url, HashMap::new(), headers, false).await
+    proxy_hls_common(st, url, HashMap::new(), headers, false, None).await
 }
 
 async fn api_cricify_hls(
@@ -834,8 +1176,9 @@ async fn api_cricify_hls(
 ) -> Response {
     let url = q.get("url").cloned().unwrap_or_default();
     let blob = q.get("h").map(|s| s.as_str()).unwrap_or("");
+    let token_api = q.get("tokenApi").cloned();
     let custom = decode_header_blob(blob);
-    proxy_hls_common(st, url, custom, headers, true).await
+    proxy_hls_common(st, url, custom, headers, true, token_api).await
 }
 
 async fn serve_asset(State(st): State<AndroidState>, uri: axum::http::Uri) -> Response {
@@ -914,8 +1257,10 @@ pub fn start(app: AppHandle) -> Result<StartedAndroidServer, String> {
 
     let client = reqwest::Client::builder()
         .redirect(Policy::none())
-        .pool_max_idle_per_host(8)
-        .connect_timeout(Duration::from_secs(5))
+        .pool_max_idle_per_host(12)
+        .connect_timeout(Duration::from_secs(8))
+        .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(30))
         .build()
         .map_err(|e| format!("reqwest client init failed: {e}"))?;
 
@@ -927,6 +1272,7 @@ pub fn start(app: AppHandle) -> Result<StartedAndroidServer, String> {
         base_url: url.clone(),
         started_at: Instant::now(),
         hls_cache: Arc::new(Mutex::new(HashMap::new())),
+        token_cache: Arc::new(Mutex::new(HashMap::new())),
     };
     let server_state = state.clone();
 

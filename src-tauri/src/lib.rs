@@ -413,6 +413,7 @@ struct AndroidEngineStatus {
 struct NativeFetchIpcResult {
     status: u16,
     content_type: String,
+    final_url: String,
     body_base64: String,
 }
 
@@ -460,7 +461,7 @@ async fn native_http_fetch(
     };
 
     let hdrs = headers.unwrap_or_default();
-    let (status, content_type, bytes) = android_server::execute_native_fetch(
+    let (status, content_type, final_url, bytes) = android_server::execute_native_fetch(
         &server.state,
         &url,
         method.as_deref(),
@@ -474,6 +475,7 @@ async fn native_http_fetch(
     Ok(NativeFetchIpcResult {
         status: status.as_u16(),
         content_type,
+        final_url,
         body_base64: STANDARD.encode(&bytes),
     })
 }

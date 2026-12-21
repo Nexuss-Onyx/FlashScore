@@ -698,6 +698,64 @@ function asInputView(input: Uint8Array, out: Uint8Array): Uint8Array {
   return out;
 }
 
+function isNonTsMediaOrText(buf: Uint8Array): boolean {
+  if (buf.length >= 8) {
+    // ISO BMFF / fMP4 / DASH segments (ftyp, styp, moof, sidx, emsg, free, mdat)
+    const box = asciiDecode(buf.subarray(4, 8));
+    if (
+      box === 'ftyp' ||
+      box === 'styp' ||
+      box === 'moof' ||
+      box === 'sidx' ||
+      box === 'emsg' ||
+      box === 'free' ||
+      box === 'mdat'
+    ) {
+      return true;
+    }
+  }
+  // WebM / Matroska EBML magic header
+  if (
+    buf.length >= 4 &&
+    buf[0] === 0x1a &&
+    buf[1] === 0x45 &&
+    buf[2] === 0xdf &&
+    buf[3] === 0xa3
+  ) {
+    return true;
+  }
+  // Leading text manifests / JSON / HTML / XML
+  let start = 0;
+  while (
+    start < Math.min(buf.length, 32) &&
+    (buf[start] === 0x20 ||
+      buf[start] === 0x09 ||
+      buf[start] === 0x0d ||
+      buf[start] === 0x0a)
+  ) {
+    start++;
+  }
+  if (start < buf.length) {
+    const ch = buf[start];
+    if (ch === 0x7b || ch === 0x5b) {
+      // '{' or '['
+      return true;
+    }
+    const prefix = asciiDecode(buf.subarray(start, Math.min(buf.length, start + 16))).toLowerCase();
+    if (
+      prefix.startsWith('#extm3u') ||
+      prefix.startsWith('<?xml') ||
+      prefix.startsWith('<mpd') ||
+      prefix.startsWith('<!doctype') ||
+      prefix.startsWith('<html') ||
+      prefix.startsWith('webvtt')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function stripDecoyMediaHeader<T extends Uint8Array>(buf: T): T | Uint8Array {
   if (!(buf instanceof Uint8Array) || buf.length < 10) return buf;
 
@@ -764,9 +822,19 @@ export function stripDecoyMediaHeader<T extends Uint8Array>(buf: T): T | Uint8Ar
     }
   }
 
-  // 5. Fallback scan for valid 188-byte-aligned MPEG-TS sync byte
+  // 5. Fallback scan: skip known non-TS containers/text and require 3 consecutive sync bytes
+  if (!webp && !png && isNonTsMediaOrText(buf)) {
+    return buf;
+  }
+
+  const requireThree = buf.length >= 377;
   for (let i = 0; i <= buf.length - 188; i++) {
-    if (isValidMpegTsAt(buf, i)) {
+    if (buf[i] !== 0x47) continue;
+    if (requireThree) {
+      if (i + 376 < buf.length && buf[i + 188] === 0x47 && buf[i + 376] === 0x47) {
+        return i === 0 ? buf : asInputView(buf, buf.subarray(i));
+      }
+    } else if (isValidMpegTsAt(buf, i)) {
       return i === 0 ? buf : asInputView(buf, buf.subarray(i));
     }
   }

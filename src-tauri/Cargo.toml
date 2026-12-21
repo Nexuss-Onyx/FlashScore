@@ -1,6 +1,6 @@
 [package]
 name = "flashscore-desktop"
-version = "1.4.0"
+version = "1.5.0"
 description = "Crash-tolerant Linux desktop & Android app for live football scores, commentary, lineups & low-latency TV streaming."
 edition = "2021"
 
@@ -24,7 +24,7 @@ tauri-plugin-window-state = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 tower-http = { version = "0.6", features = ["cors"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "gzip"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "gzip", "deflate", "brotli"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 base64 = "0.22"
 flate2 = "1"

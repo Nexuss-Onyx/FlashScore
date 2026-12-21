@@ -6,6 +6,7 @@ import {
 import {
   CricifyConfigManager,
   DEFAULT_CRICIFY_USER_AGENT,
+  type CricifyConfigStorage,
 } from './config.ts';
 import {
   parsePlaylist,
@@ -40,6 +41,36 @@ export function isValidCricifySlug(slug: string): boolean {
   return SLUG_RE.test((slug || '').trim());
 }
 
+export function cleanImageUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const lower = trimmed.toLowerCase();
+  if (lower === 'null' || lower === 'undefined' || lower === 'none' || lower === 'n/a') {
+    return '';
+  }
+  return trimmed;
+}
+
+function looksLikeHtmlOrChallenge(body: string, contentType: string): boolean {
+  const ct = contentType.toLowerCase();
+  if (ct.includes('text/html') || ct.includes('application/xhtml+xml')) {
+    return true;
+  }
+  const head = body.trimStart().slice(0, 256).toLowerCase();
+  if (
+    head.startsWith('<!doctype html') ||
+    head.startsWith('<html') ||
+    head.startsWith('<head') ||
+    head.startsWith('<script') ||
+    head.includes('just a moment...') ||
+    head.includes('cf-browser-verification')
+  ) {
+    return true;
+  }
+  return false;
+}
+
 interface CacheRecord<T> {
   value: T;
   expiresAt: number;
@@ -48,9 +79,13 @@ interface CacheRecord<T> {
 export interface CricifyClientOptions {
   countryCode?: string;
   configTtlMs?: number;
+  fallbackTtlMs?: number;
+  fallbackBaseUrls?: string[];
   dataTtlMs?: number;
   fetchFn?: typeof fetch;
   lookupFn?: LookupAllFn;
+  storage?: CricifyConfigStorage;
+  storageKey?: string;
 }
 
 function normalizeStreamItem(raw: Record<string, unknown>): CricifyStreamItem {
@@ -90,6 +125,7 @@ export class CricifyClient {
   private readonly fetchFn: typeof fetch;
   private readonly lookupFn?: LookupAllFn;
   private readonly cache = new Map<string, CacheRecord<unknown>>();
+  private readonly lastGood = new Map<string, unknown>();
   private readonly inflight = new Map<string, Promise<unknown>>();
 
   constructor(options: CricifyClientOptions = {}) {
@@ -99,8 +135,12 @@ export class CricifyClient {
     this.configManager = new CricifyConfigManager({
       countryCode: options.countryCode,
       ttlMs: options.configTtlMs,
+      fallbackTtlMs: options.fallbackTtlMs,
+      fallbackBaseUrls: options.fallbackBaseUrls,
       fetchFn: this.fetchFn,
       lookupFn: this.lookupFn,
+      storage: options.storage,
+      storageKey: options.storageKey,
     });
     this.tokenManager = new PlaylistTokenManager({
       fetchFn: this.fetchFn,
@@ -110,6 +150,20 @@ export class CricifyClient {
 
   getTokenManager(): PlaylistTokenManager {
     return this.tokenManager;
+  }
+
+  invalidateConfig(): void {
+    this.configManager.invalidate();
+  }
+
+  hydrateLastGood(key: string, value: unknown): void {
+    if (value !== undefined && value !== null) {
+      this.lastGood.set(key, value);
+    }
+  }
+
+  getLastGood<T>(key: string): T | undefined {
+    return this.lastGood.get(key) as T | undefined;
   }
 
   async bootstrap(force = false): Promise<CricifyBootstrapData> {
@@ -133,8 +187,22 @@ export class CricifyClient {
     }
     const p = loader()
       .then((value) => {
-        this.cache.set(key, { value, expiresAt: Date.now() + ttlMs });
+        const hasUsableData = Array.isArray(value)
+          ? value.length > 0 || !this.lastGood.has(key)
+          : true;
+        if (hasUsableData) {
+          this.cache.set(key, { value, expiresAt: Date.now() + ttlMs });
+          this.lastGood.set(key, value);
+        }
         return value;
+      })
+      .catch((err) => {
+        // Stale-while-revalidate backup so transient mobile blips never blank the UI
+        const backup = this.lastGood.get(key) as T | undefined;
+        if (backup !== undefined) {
+          return backup;
+        }
+        throw err;
       })
       .finally(() => {
         this.inflight.delete(key);
@@ -147,36 +215,104 @@ export class CricifyClient {
     relativePath: string,
     useSecondary = false
   ): Promise<T> {
-    const cfg = await this.configManager.getConfig();
-    const base =
-      useSecondary && cfg.cricApi1 ? cfg.cricApi1 : cfg.cricApi2;
     const cleanRel = relativePath.replace(/^\/+/, '');
-    const targetUrl = `${base}/${cleanRel}`;
+    const attemptedBases = new Set<string>();
+    let lastError: unknown;
 
-    const attempt = async (url: string): Promise<T> => {
-      const res = await safeFetch(url, {
-        timeoutMs: 10_000,
-        fetchFn: this.fetchFn,
-        lookupFn: this.lookupFn,
-        headers: {
-          'User-Agent': cfg.userAgent || DEFAULT_CRICIFY_USER_AGENT,
-          Accept: 'application/json, text/plain, */*',
-        },
-      });
-      if (!res.ok) {
-        throw new Error(`Cricify API HTTP ${res.status} for ${cleanRel}`);
+    const tryBase = async (base: string, userAgent: string): Promise<T> => {
+      const targetUrl = `${base}/${cleanRel}`;
+      let attemptErr: unknown;
+
+      for (let attempt = 0; attempt <= 1; attempt++) {
+        try {
+          const res = await safeFetch(targetUrl, {
+            timeoutMs: 12_000,
+            fetchFn: this.fetchFn,
+            lookupFn: this.lookupFn,
+            headers: {
+              'User-Agent': userAgent || DEFAULT_CRICIFY_USER_AGENT,
+              Accept: 'application/json, text/plain, */*',
+            },
+          });
+
+          if (!res.ok) {
+            attemptErr = new Error(`Cricify API HTTP ${res.status} for ${cleanRel}`);
+            if ((res.status === 429 || res.status >= 500) && attempt === 0) {
+              await new Promise((r) => setTimeout(r, 250));
+              continue;
+            }
+            throw attemptErr;
+          }
+
+          const ct = res.headers?.get?.('content-type') || '';
+          const rawBody = await res.text();
+          if (!rawBody || !rawBody.trim()) {
+            throw new Error(`Cricify API returned empty body for ${cleanRel}`);
+          }
+          if (looksLikeHtmlOrChallenge(rawBody, ct)) {
+            throw new Error(`Cricify API returned HTML/challenge page from ${base}`);
+          }
+
+          const unwrapped = unwrapDrakeResponse<T>(rawBody);
+          this.configManager.recordWorkingBase(base);
+          return unwrapped;
+        } catch (err) {
+          attemptErr = err;
+          if (attempt === 0) {
+            const msg = err instanceof Error ? err.message : '';
+            const isNonRetryableContent =
+              msg.includes('HTML/challenge') ||
+              msg.includes('decrypt') ||
+              msg.includes('HTTP 404');
+            if (!isNonRetryableContent) {
+              await new Promise((r) => setTimeout(r, 250));
+              continue;
+            }
+          }
+          throw err;
+        }
       }
-      const rawBody = await res.text();
-      return unwrapDrakeResponse<T>(rawBody);
+
+      throw attemptErr instanceof Error
+        ? attemptErr
+        : new Error(`Cricify API failed for ${cleanRel}`);
+    };
+
+    const runAcrossBases = async (forceRefreshConfig: boolean): Promise<T> => {
+      const cfg = await this.configManager.getConfig(forceRefreshConfig);
+      const candidates = this.configManager.getCandidateBases(cfg);
+      const ordered =
+        useSecondary && cfg.cricApi1
+          ? [cfg.cricApi1, ...candidates.filter((b) => b !== cfg.cricApi1)]
+          : candidates;
+
+      for (const base of ordered) {
+        if (attemptedBases.has(base)) continue;
+        attemptedBases.add(base);
+        try {
+          return await tryBase(base, cfg.userAgent || DEFAULT_CRICIFY_USER_AGENT);
+        } catch (err) {
+          lastError = err;
+        }
+      }
+
+      throw lastError instanceof Error
+        ? lastError
+        : new Error(`All Cricify API hosts failed for ${cleanRel}`);
     };
 
     try {
-      return await attempt(targetUrl);
-    } catch (err) {
-      if (!useSecondary && cfg.cricApi1 && cfg.cricApi1 !== cfg.cricApi2) {
-        return attempt(`${cfg.cricApi1}/${cleanRel}`);
+      return await runAcrossBases(false);
+    } catch (firstErr) {
+      lastError = firstErr;
+      // Domain may have rotated — force-rebootstrap Firebase RC once and retry any new bases
+      try {
+        return await runAcrossBases(true);
+      } catch {
+        throw lastError instanceof Error
+          ? lastError
+          : new Error(`Cricify API failed for ${cleanRel}`);
       }
-      throw err;
     }
   }
 
@@ -232,7 +368,7 @@ export class CricifyClient {
           id: String(item.id ?? item._id ?? idx + 1),
           title,
           slug,
-          image: String(item.image ?? '').trim(),
+          image: cleanImageUrl(item.image ?? item.logo),
           catLink,
           catLinkHeaders,
           hasPlaylist,
@@ -257,11 +393,12 @@ export class CricifyClient {
 
       return rawList.map((item, idx) => {
         const title = String(item.title ?? item.name ?? `Cat ${idx + 1}`).trim();
+        const img = cleanImageUrl(item.image ?? item.logo);
         return {
           id: String(item.id ?? item._id ?? idx + 1),
           title,
           slug: slugifyCategoryTitle(title),
-          image: typeof item.image === 'string' ? item.image.trim() : undefined,
+          image: img || undefined,
         };
       });
     });
@@ -311,14 +448,14 @@ export class CricifyClient {
             id: String(ev.id ?? ev._id ?? `ev-${idx}`),
             slug: typeof ev.slug === 'string' && ev.slug.trim() ? ev.slug.trim() : undefined,
             title: String(ev.title ?? '').trim(),
-            eventLogo: String(infoObj?.eventLogo ?? ev.eventLogo ?? ev.image ?? ev.logo ?? '').trim(),
+            eventLogo: cleanImageUrl(infoObj?.eventLogo ?? ev.eventLogo ?? ev.image ?? ev.logo),
             eventInfo: eventInfoStr,
             eventType,
             eventCat,
             teamAName: String(infoObj?.teamA ?? ev.teamAName ?? '').trim(),
-            teamALogo: String(infoObj?.teamAFlag ?? ev.teamALogo ?? '').trim(),
+            teamALogo: cleanImageUrl(infoObj?.teamAFlag ?? ev.teamALogo),
             teamBName: String(infoObj?.teamB ?? ev.teamBName ?? '').trim(),
-            teamBLogo: String(infoObj?.teamBFlag ?? ev.teamBLogo ?? '').trim(),
+            teamBLogo: cleanImageUrl(infoObj?.teamBFlag ?? ev.teamBLogo),
             startTime: String(infoObj?.startTime ?? ev.startTime ?? '').trim(),
             endTime: String(infoObj?.endTime ?? ev.endTime ?? '').trim(),
             priority: Number(infoObj?.isHot ?? ev.priority ?? 0) || 0,
@@ -362,13 +499,15 @@ export class CricifyClient {
         >(`categories/${slug}.txt`);
         if (!Array.isArray(rawList)) return [];
 
-        return rawList.map((ch, idx) => ({
-          id: String(ch.id ?? ch._id ?? `ch-${idx}`),
-          title: String(ch.title ?? ch.name ?? '').trim(),
-          slug: String(ch.slug ?? '').trim(),
-          channelLogo: String(ch.channelLogo ?? ch.logo ?? '').trim(),
-          category: String(ch.category ?? slug).trim(),
-        }));
+        return rawList
+          .filter((ch) => ch && ch.publish !== '0' && ch.publish !== false)
+          .map((ch, idx) => ({
+            id: String(ch.id ?? ch._id ?? `ch-${idx}`),
+            title: String(ch.title ?? ch.name ?? '').trim(),
+            slug: String(ch.slug ?? '').trim(),
+            channelLogo: cleanImageUrl(ch.channelLogo ?? ch.logo ?? ch.image),
+            category: String(ch.category ?? ch.cat ?? slug).trim(),
+          }));
       }
     );
   }
@@ -395,8 +534,8 @@ export class CricifyClient {
           id: String(raw.id ?? raw._id ?? cleanSlug),
           title: String(raw.title ?? raw.name ?? cleanSlug).trim(),
           slug: String(raw.slug ?? cleanSlug).trim(),
-          channelLogo: String(raw.channelLogo ?? raw.logo ?? '').trim(),
-          category: String(raw.category ?? '').trim(),
+          channelLogo: cleanImageUrl(raw.channelLogo ?? raw.logo ?? raw.image),
+          category: String(raw.category ?? raw.cat ?? '').trim(),
           streamUrls: rawStreams.map((s) =>
             normalizeStreamItem((s ?? {}) as Record<string, unknown>)
           ),
@@ -442,19 +581,37 @@ export class CricifyClient {
         try {
           const { url: cleanUrl, headers: pipeHeaders } =
             parseStreamPipeHeaders(candidate, {}, PLAYLIST_DEFAULT_UA);
-          const reqHeaders: Record<string, string> = {
+          const primaryHeaders: Record<string, string> = {
             'User-Agent': PLAYLIST_DEFAULT_UA,
             Accept: '*/*',
             ...pipeHeaders,
             [CRICIFY_ACCESS_HEADER]: utcAccessToken(),
           };
 
-          const res = await safeFetch(cleanUrl, {
-            timeoutMs: 10_000,
+          let res = await safeFetch(cleanUrl, {
+            timeoutMs: 12_000,
             fetchFn: this.fetchFn,
             lookupFn: this.lookupFn,
-            headers: reqHeaders,
+            headers: primaryHeaders,
           });
+
+          // Some playlist CDNs reject Firefox 78 or the x-test header with 403/429
+          if (res.status === 403 || res.status === 429) {
+            const altHeaders: Record<string, string> = {
+              Accept: '*/*',
+              ...pipeHeaders,
+              'User-Agent': pipeHeaders['User-Agent'] || DEFAULT_CRICIFY_USER_AGENT,
+            };
+            delete altHeaders[CRICIFY_ACCESS_HEADER];
+            await new Promise((r) => setTimeout(r, 300));
+            res = await safeFetch(cleanUrl, {
+              timeoutMs: 12_000,
+              fetchFn: this.fetchFn,
+              lookupFn: this.lookupFn,
+              headers: altHeaders,
+            });
+          }
+
           if (!res.ok) {
             throw new Error(`Playlist HTTP ${res.status}`);
           }

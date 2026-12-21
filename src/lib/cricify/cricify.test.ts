@@ -849,4 +849,152 @@ test('Cricify stream ranking, channel monograms, and live channel categories wor
   assert.deepEqual(chCats.map((c) => c.slug), ['sports', 'news']);
 });
 
+test('CricifyClient fails over from parked HTML host, auto-rebootstraps, maps image/cat, and sanitizes null', async () => {
+  const mockLookup = async () => [{ address: '93.184.216.34', family: 4 }];
+  let rcCalls = 0;
 
+  const client = new CricifyClient({
+    lookupFn: mockLookup,
+    fallbackTtlMs: 20,
+    fetchFn: async (input) => {
+      const u = String(input);
+      if (u.includes('/installations')) {
+        return new Response(JSON.stringify({ authToken: { token: 'fis-auth' } }), { status: 200 });
+      }
+      if (u.includes('firebaseremoteconfig')) {
+        rcCalls += 1;
+        const api = rcCalls === 1 ? 'https://parked.example.com/' : 'https://rotated.example.com/';
+        return new Response(
+          JSON.stringify({
+            conditions: [],
+            parameters: { cric_api2: { defaultValue: { value: api } } },
+          }),
+          { status: 200 }
+        );
+      }
+      if (u.startsWith('https://parked.example.com/')) {
+        return new Response('<html><head><title>Domain for sale</title></head></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
+      if (u.startsWith('https://cfyksbdkh144.top/')) {
+        return new Response('Server error', { status: 503 });
+      }
+      if (u.startsWith('https://rotated.example.com/categories/sports.txt')) {
+        return new Response(
+          JSON.stringify([
+            { id: '1', title: 'TNT 1', slug: 'tnt1', image: 'https://img.example.com/tnt.png', cat: 'Sports', publish: '1' },
+            { id: '2', title: 'Null Logo Ch', slug: 'nullch', image: 'null', cat: 'Sports', publish: '1' },
+            { id: '3', title: 'Hidden', slug: 'hidden', image: 'https://img.example.com/h.png', publish: '0' },
+          ]),
+          { status: 200, headers: { 'content-type': 'text/plain' } }
+        );
+      }
+      return new Response('', { status: 404 });
+    },
+  });
+
+  const channels = await client.getChannelsByCategory('sports', true);
+  assert.ok(rcCalls >= 2, 'should rebootstrap Firebase RC after initial hosts fail');
+  assert.equal(channels.length, 2);
+  assert.equal(channels[0].channelLogo, 'https://img.example.com/tnt.png');
+  assert.equal(channels[0].category, 'Sports');
+  assert.equal(channels[1].channelLogo, '');
+});
+
+test('CricifyConfigManager uses short TTL on fallback and persists non-fallback config across restarts', async () => {
+  const mockLookup = async () => [{ address: '93.184.216.34', family: 4 }];
+  const mem = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => { mem.set(k, v); },
+    removeItem: (k: string) => { mem.delete(k); },
+  };
+
+  let shouldFail = true;
+  const mgr1 = new CricifyConfigManager({
+    lookupFn: mockLookup,
+    storage,
+    fallbackTtlMs: 30,
+    fetchFn: async (input) => {
+      if (shouldFail) throw new Error('network down');
+      const u = String(input);
+      if (u.includes('/installations')) {
+        return new Response(JSON.stringify({ authToken: { token: 'fis-auth' } }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          conditions: [],
+          parameters: { cric_api2: { defaultValue: { value: 'https://fresh-rc.example.com/' } } },
+        }),
+        { status: 200 }
+      );
+    },
+  });
+
+  const fb = await mgr1.getBootstrapData();
+  assert.equal(fb.source, 'fallback');
+  assert.ok(fb.apiBase.includes('cfyksbdkh144.top'));
+  assert.equal(mem.size, 0, 'fallback config must not be persisted');
+
+  shouldFail = false;
+  await new Promise((r) => setTimeout(r, 40));
+  const live = await mgr1.getBootstrapData();
+  assert.equal(live.source, 'firebase_rc');
+  assert.equal(live.apiBase, 'https://fresh-rc.example.com');
+  assert.equal(Array.from(mem.keys()).length, 1, 'live RC config must be persisted');
+
+  // New instance starting offline should fall back to persisted working host
+  const mgr2 = new CricifyConfigManager({
+    lookupFn: mockLookup,
+    storage,
+    fetchFn: async () => { throw new Error('offline cold boot'); },
+  });
+  const recovered = await mgr2.getBootstrapData();
+  assert.equal(recovered.apiBase, 'https://fresh-rc.example.com');
+});
+
+test('CricifyClient retries playlists once on HTTP 429 without x-test header', async () => {
+  const mockLookup = async () => [{ address: '93.184.216.34', family: 4 }];
+  let calls = 0;
+  let secondHadXTest = true;
+
+  const client = new CricifyClient({
+    lookupFn: mockLookup,
+    fetchFn: async (_input, init) => {
+      calls += 1;
+      const hdrs = new Headers(init?.headers);
+      if (calls === 1) {
+        return new Response('rate limited', { status: 429 });
+      }
+      secondHadXTest = hdrs.has('x-test');
+      return new Response('#EXTM3U\n#EXTINF:-1,Sky Main\nhttps://cdn.example.com/sky.m3u8\n', {
+        status: 200,
+      });
+    },
+  });
+
+  const pl = await client.getPlaylistItems({ path: 'https://pl.example.com/list.m3u' }, true);
+  assert.equal(calls, 2);
+  assert.equal(secondHadXTest, false);
+  assert.equal(pl.items.length, 1);
+  assert.equal(pl.items[0].name, 'Sky Main');
+});
+
+test('stripDecoyMediaHeader does not corrupt fMP4 or text manifests containing 0x47 bytes', () => {
+  // Craft a fake fMP4 segment with coincidental 0x47 bytes spaced 188 apart
+  const fmp4 = new Uint8Array(600);
+  fmp4.set([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70], 0); // ftyp box
+  fmp4[20] = 0x47;
+  fmp4[20 + 188] = 0x47;
+  fmp4[20 + 376] = 0x47;
+  const outFmp4 = stripDecoyMediaHeader(fmp4);
+  assert.equal(outFmp4.length, fmp4.length);
+
+  // Craft an HLS manifest buffer with coincidental 0x47 ('G') chars spaced 188 apart
+  const m3uText = `#EXTM3U\n${'A'.repeat(20)}G${'B'.repeat(187)}G${'C'.repeat(187)}G${'D'.repeat(20)}`;
+  const m3uBuf = new TextEncoder().encode(m3uText);
+  const outM3u = stripDecoyMediaHeader(m3uBuf);
+  assert.equal(outM3u.length, m3uBuf.length);
+});
