@@ -215,10 +215,7 @@ jobs:
               if pm and pm.group(1) not in override_libs:
                   override_libs.append(pm.group(1))
           override_val = ",".join(override_libs)
-          uses_sdk_tag = (
-              f'<uses-sdk android:minSdkVersion="22" android:targetSdkVersion="35" '
-              f'tools:overrideLibrary="{override_val}" />'
-          )
+          uses_sdk_tag = f'<uses-sdk tools:overrideLibrary="{override_val}" />'
           if "<uses-sdk" in text:
               text = re.sub(r'<uses-sdk\b[^>]*/?>', uses_sdk_tag, text, count=1)
           else:
@@ -341,7 +338,7 @@ jobs:
           "$APKSIGNER" verify --min-sdk-version 22 --verbose "$OUT_APK"
           "$AAPT2" dump xmltree "$OUT_APK" --file AndroidManifest.xml | head -n 60
           BADGING=$("$AAPT2" dump badging "$OUT_APK")
-          echo "$BADGING" | grep -iE "package:|sdkVersion:|targetSdkVersion:|native-code:|uses-permission:|application-debuggable" || true
+          echo "$BADGING" | head -n 25
           echo "$BADGING" | grep -q "armeabi-v7a" || { echo "ERROR: missing armeabi-v7a!"; exit 1; }
           echo "$BADGING" | grep -q "arm64-v8a" || { echo "ERROR: missing arm64-v8a!"; exit 1; }
           echo "$BADGING" | grep -q "x86_64" || { echo "ERROR: missing x86_64!"; exit 1; }
