@@ -298,7 +298,7 @@ export async function safeFetch(
 ): Promise<Response> {
   const {
     timeoutMs = 10_000,
-    maxRedirects = 5,
+    maxRedirects = 8,
     allowHttp = true,
     fetchFn = fetch,
     lookupFn,

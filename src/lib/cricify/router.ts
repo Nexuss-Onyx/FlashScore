@@ -39,11 +39,22 @@ const ALLOWED_PROXY_HEADER_NAMES = new Set([
   'cookie',
   'range',
   'x-requested-with',
+  'sec-ch-ua',
+  'sec-ch-ua-mobile',
+  'sec-ch-ua-platform',
+  'if-modified-since',
+  'if-none-match',
 ]);
 
 const MAX_DECOY_BUFFER_BYTES = 8 * 1024 * 1024;
 
+function setCorsHeaders(res: Response): void {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Expose-Headers', '*');
+}
+
 function sendCricifyError(res: Response, err: unknown, fallbackMessage: string): void {
+  setCorsHeaders(res);
   if (err instanceof InvalidExternalUrlError) {
     res.status(400).json({ error: err.message });
     return;
@@ -112,10 +123,15 @@ export function createCricifyRouter(client = new CricifyClient()): Router {
     try {
       const force = req.query.fresh === '1';
       const cat = typeof req.query.cat === 'string' ? req.query.cat.trim() : undefined;
-      const [eventCats, events] = await Promise.all([
+      const [evCatsRes, evRes] = await Promise.allSettled([
         client.getEventCategories(force),
         client.getLiveEvents(cat, force),
       ]);
+      if (evCatsRes.status === 'rejected' && evRes.status === 'rejected') {
+        throw evRes.reason || evCatsRes.reason;
+      }
+      const eventCats = evCatsRes.status === 'fulfilled' ? evCatsRes.value : [];
+      const events = evRes.status === 'fulfilled' ? evRes.value : [];
       res.setHeader('Cache-Control', 'public, max-age=20');
       res.json({
         eventCats,
@@ -439,10 +455,26 @@ export function createCricifyRouter(client = new CricifyClient()): Router {
           fetchUrl = signed.signedUrl;
         }
 
-        const response = await safeFetch(fetchUrl, {
-          timeoutMs: 10_000,
-          headers: decodedHeaders,
-        });
+        const doFetch = () =>
+          safeFetch(fetchUrl, {
+            timeoutMs: 14_000,
+            headers: decodedHeaders,
+          });
+
+        let response: globalThis.Response;
+        try {
+          response = await doFetch();
+          if (response.status >= 502 && response.status <= 504) {
+            await new Promise((r) => setTimeout(r, 250));
+            response = await doFetch();
+          }
+        } catch (err) {
+          if (err instanceof InvalidExternalUrlError || err instanceof SsrfBlockedError) {
+            throw err;
+          }
+          await new Promise((r) => setTimeout(r, 250));
+          response = await doFetch();
+        }
         return { response, targetUsed: response.url || fetchUrl };
       };
 
@@ -453,6 +485,8 @@ export function createCricifyRouter(client = new CricifyClient()): Router {
         client.getTokenManager().invalidate(tokenApi, decodedHeaders);
         ({ response: upstream, targetUsed } = await fetchTargetWithOptionalToken(true));
       }
+
+      setCorsHeaders(res);
 
       if (!upstream.ok && upstream.status !== 206) {
         res.status(upstream.status).end();
@@ -470,8 +504,6 @@ export function createCricifyRouter(client = new CricifyClient()): Router {
         ct.includes('application/dash+xml') ||
         ct.includes('dash+xml');
 
-      res.setHeader('Access-Control-Allow-Origin', '*');
-
       if (isPlaylist) {
         const text = await upstream.text();
         const rewritten = rewriteCricifyHlsManifest(text, targetUsed, (nextUrl) =>
@@ -479,7 +511,9 @@ export function createCricifyRouter(client = new CricifyClient()): Router {
             url: nextUrl,
             headers: decodedHeaders,
             tokenApi:
-              tokenApi && nextUrl.toLowerCase().includes('.m3u8')
+              tokenApi &&
+              (nextUrl.toLowerCase().includes('.m3u8') ||
+                nextUrl.toLowerCase().includes('.php'))
                 ? tokenApi
                 : undefined,
           })
@@ -547,9 +581,13 @@ export function createCricifyRouter(client = new CricifyClient()): Router {
 
         const cleaned = stripDecoyMediaHeader(rawBuf);
         const wasUnpacked = cleaned !== rawBuf && cleaned.length !== rawBuf.length;
+        const isDisguisedTs =
+          wasUnpacked ||
+          (pathname.endsWith('.ts') &&
+            (!ct || ct.startsWith('image/') || ct.includes('text/plain') || ct.includes('octet-stream')));
 
         res.status(upstream.status);
-        if (wasUnpacked) {
+        if (isDisguisedTs) {
           res.setHeader('Content-Type', 'video/mp2t');
         } else if (ct) {
           res.setHeader('Content-Type', ct);

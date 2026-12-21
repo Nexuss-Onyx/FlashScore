@@ -191,7 +191,7 @@ fn wait_for_health(port: u16, max_wait: Duration) -> bool {
         if check_health_http(port, Duration::from_millis(250)) {
             return true;
         }
-        thread::sleep(Duration::from_millis(75));
+        thread::sleep(Duration::from_millis(50));
     }
     false
 }
@@ -338,7 +338,12 @@ fn open_in_external_player(url: String, title: Option<String>) -> Result<String,
         .arg("--force-window=yes")
         .arg("--hwdec=auto-safe")
         .arg("--cache=yes")
-        .arg("--demuxer-max-bytes=32M")
+        .arg("--cache-secs=45")
+        .arg("--demuxer-readahead-secs=45")
+        .arg("--demuxer-max-bytes=64M")
+        .arg("--demuxer-max-back-bytes=16M")
+        .arg("--network-timeout=15")
+        .arg("--hls-bitrate=max")
         .arg(format!("--title={label}"))
         .arg(clean_url)
         .stdin(Stdio::null())

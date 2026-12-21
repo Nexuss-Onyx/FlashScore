@@ -24,6 +24,9 @@ import type { MatchVideoDrmConfig } from '../lib/types';
 import { LoadingSpinner } from './LoadingSpinner';
 
 const MANUAL_QUALITY_STORAGE_KEY = 'flashscore_manual_stream_quality_v1';
+const LIVE_SYNC_OFFSET_SEC = 45;
+const LIVE_MAX_LATENCY_SEC = 75;
+const LIVE_DRIFT_RESET_SEC = 80;
 
 function loadSavedManualHeight(): number | null {
   try {
@@ -327,20 +330,26 @@ export function HlsVideoPlayer({
             drm: {
               ...(Object.keys(clearKeys).length > 0 ? { clearKeys } : {}),
             },
+            manifest: {
+              ...(isLive ? { defaultPresentationDelay: LIVE_SYNC_OFFSET_SEC } : {}),
+            },
             streaming: {
-              bufferingGoal: 24,
-              rebufferingGoal: 3,
+              bufferingGoal: isEcoMode ? 28 : 42,
+              rebufferingGoal: 5,
+              bufferBehind: isEcoMode ? 20 : 45,
               retryParameters: {
-                maxAttempts: 3,
-                baseDelay: 700,
+                maxAttempts: 4,
+                baseDelay: 600,
                 backoffFactor: 1.5,
                 fuzzFactor: 0.2,
-                timeout: 12000,
+                timeout: 14000,
               },
             },
             abr: {
               enabled: true,
-              defaultBandwidthEstimate: 2_800_000,
+              defaultBandwidthEstimate: 1_800_000,
+              bandwidthDowngradeTarget: 0.9,
+              bandwidthUpgradeTarget: 0.72,
             },
           });
 
@@ -430,21 +439,24 @@ export function HlsVideoPlayer({
             lowLatencyMode: false,
             enableInterstitialPlayback: false,
             interstitialsController: undefined,
-            liveSyncDuration: isLive ? 30 : undefined,
-            liveMaxLatencyDuration: isLive ? 44 : undefined,
-            maxLiveSyncPlaybackRate: isLive ? 1.04 : 1,
-            maxBufferLength: isEcoMode ? 20 : 36,
-            maxMaxBufferLength: isEcoMode ? 32 : 60,
-            backBufferLength: isEcoMode ? 12 : 30,
+            liveSyncDuration: isLive ? LIVE_SYNC_OFFSET_SEC : undefined,
+            liveMaxLatencyDuration: isLive ? LIVE_MAX_LATENCY_SEC : undefined,
+            maxLiveSyncPlaybackRate: 1,
+            maxBufferLength: isEcoMode ? 30 : 48,
+            maxMaxBufferLength: isEcoMode ? 48 : 90,
+            maxBufferHole: 0.8,
+            nudgeMaxRetry: 5,
+            highBufferWatchdogPeriod: 3,
+            backBufferLength: isEcoMode ? 20 : 45,
             startLevel: -1,
-            abrEwmaDefaultEstimate: 2_800_000,
-            abrBandWidthFactor: 0.9,
-            abrBandWidthUpFactor: 0.75,
-            fragLoadingTimeOut: 14000,
+            abrEwmaDefaultEstimate: 1_800_000,
+            abrBandWidthFactor: 0.82,
+            abrBandWidthUpFactor: 0.65,
+            fragLoadingTimeOut: 15000,
             manifestLoadingTimeOut: 14000,
-            fragLoadingMaxRetry: 4,
-            manifestLoadingMaxRetry: 3,
-            levelLoadingMaxRetry: 3,
+            fragLoadingMaxRetry: 5,
+            manifestLoadingMaxRetry: 4,
+            levelLoadingMaxRetry: 4,
           });
 
           hlsRef.current = hls;
@@ -549,7 +561,7 @@ export function HlsVideoPlayer({
     };
   }, [src, fallbackMp4, isLive, mediaKind, drm, attemptPlay, retryNonce]);
 
-  // Monitor live-edge offset (-30s window) & buffered runway ahead every 1s
+  // Monitor live-edge offset (-45s buffered window) & avoid starving playback
   useEffect(() => {
     const timer = window.setInterval(() => {
       const hls = hlsRef.current;
@@ -564,14 +576,14 @@ export function HlsVideoPlayer({
           seekEnd && Number.isFinite(seekEnd) && seekEnd > 0
             ? seekEnd
             : typeof syncPos === 'number' && Number.isFinite(syncPos) && syncPos > 0
-              ? syncPos + 30
+              ? syncPos + LIVE_SYNC_OFFSET_SEC
               : null;
 
         if (liveEdge !== null) {
           const offsetFromEdge = Math.max(0, Math.round(liveEdge - video.currentTime));
           setLatencySec(offsetFromEdge);
-          if (!video.paused && offsetFromEdge > 48) {
-            video.currentTime = Math.max(seekStart + 1, liveEdge - 30);
+          if (!video.paused && offsetFromEdge > LIVE_DRIFT_RESET_SEC) {
+            video.currentTime = Math.max(seekStart + 1, liveEdge - LIVE_SYNC_OFFSET_SEC);
           }
         }
       }
@@ -649,7 +661,7 @@ export function HlsVideoPlayer({
     bumpControls();
     if (video.paused) {
       const hls = hlsRef.current;
-      if (isLive && hls?.liveSyncPosition && hls.liveSyncPosition - video.currentTime > 18) {
+      if (isLive && hls?.liveSyncPosition && hls.liveSyncPosition - video.currentTime > 35) {
         const seekStart = video.seekable.length > 0 ? video.seekable.start(0) : 0;
         video.currentTime = Math.max(seekStart + 1, hls.liveSyncPosition);
       }
@@ -676,7 +688,7 @@ export function HlsVideoPlayer({
     const seekEnd = video.seekable.length > 0 ? video.seekable.end(video.seekable.length - 1) : 0;
     const target =
       seekEnd > 0
-        ? Math.max(seekStart + 1, seekEnd - 30)
+        ? Math.max(seekStart + 1, seekEnd - LIVE_SYNC_OFFSET_SEC)
         : hls?.liveSyncPosition
           ? Math.max(seekStart + 1, hls.liveSyncPosition)
           : video.currentTime;
@@ -942,11 +954,11 @@ export function HlsVideoPlayer({
                 <button
                   type="button"
                   onClick={handleJumpLive}
-                  title="Jump to live"
+                  title="Jump near live (45s buffer cushion)"
                   className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[11px] font-mono text-zinc-200 hover:bg-white/15 transition-colors whitespace-nowrap min-h-[34px]"
                 >
                   <span className="w-1.5 h-1.5 rounded-full bg-white" aria-hidden="true" />
-                  <span>Live</span>
+                  <span>{latencySec !== null && latencySec > 0 ? `Live (-${latencySec}s)` : 'Live'}</span>
                 </button>
               )}
             </div>

@@ -18,6 +18,13 @@ export function createCricifyClient(
   return new CricifyClient(options);
 }
 
+export function configureDefaultCricifyClient(
+  options: CricifyClientOptions
+): CricifyClient {
+  defaultClient = new CricifyClient(options);
+  return defaultClient;
+}
+
 export function getDefaultCricifyClient(): CricifyClient {
   if (!defaultClient) {
     defaultClient = new CricifyClient();

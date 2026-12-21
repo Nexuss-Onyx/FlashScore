@@ -104,6 +104,16 @@ export class DiskSnapshotCache {
     this.scheduleFlush();
   }
 
+  delete(key: string): boolean {
+    if (!this.loaded) this.load();
+    const removed = this.store.delete(key);
+    if (removed) {
+      this.dirty = true;
+      this.scheduleFlush();
+    }
+    return removed;
+  }
+
   entries(): IterableIterator<[string, SnapshotRecord]> {
     if (!this.loaded) this.load();
     return this.store.entries();

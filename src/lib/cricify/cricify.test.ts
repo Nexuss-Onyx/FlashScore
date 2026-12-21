@@ -6,6 +6,7 @@ import {
   assertSafeExternalUrl,
   bakerMerge,
   buildRapidStreamzTokenBody,
+  configureDefaultCricifyClient,
   CricifyClient,
   CricifyConfigManager,
   decodeHeaderBlob,
@@ -18,6 +19,7 @@ import {
   extractNestedIframes,
   extractYouTubeHlsManifest,
   formatClearKeyJwk,
+  getDefaultCricifyClient,
   isPrivateOrReservedIp,
   isValidCricifySlug,
   isValidMpegTsAt,
@@ -997,4 +999,61 @@ test('stripDecoyMediaHeader does not corrupt fMP4 or text manifests containing 0
   const m3uBuf = new TextEncoder().encode(m3uText);
   const outM3u = stripDecoyMediaHeader(m3uBuf);
   assert.equal(outM3u.length, m3uBuf.length);
+});
+
+test('CricifyClient invokes onCacheWrite safely and configureDefaultCricifyClient replaces the shared singleton', async () => {
+  const mockLookup = async () => [{ address: '93.184.216.34', family: 4 }];
+  const writes: Array<{ key: string; value: unknown }> = [];
+
+  const mockFetch: typeof fetch = async (input) => {
+    const u = String(input);
+    if (u.includes('/installations')) {
+      return new Response(JSON.stringify({ authToken: { token: 'fis-auth' } }), { status: 200 });
+    }
+    if (u.includes('firebaseremoteconfig')) {
+      return new Response(
+        JSON.stringify({
+          conditions: [],
+          parameters: { cric_api2: { defaultValue: { value: 'https://persist.example.com/' } } },
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.endsWith('/cats.txt')) {
+      return new Response(
+        JSON.stringify([{ id: '1', title: 'Sports' }]),
+        { status: 200 }
+      );
+    }
+    return new Response('[]', { status: 200 });
+  };
+
+  const client = new CricifyClient({
+    lookupFn: mockLookup,
+    fetchFn: mockFetch,
+    onCacheWrite: (key, value) => {
+      writes.push({ key, value });
+    },
+  });
+
+  const cats = await client.getCategories(true);
+  assert.equal(cats.length, 1);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].key, 'cats');
+
+  const throwingClient = new CricifyClient({
+    lookupFn: mockLookup,
+    fetchFn: mockFetch,
+    onCacheWrite: () => {
+      throw new Error('disk full');
+    },
+  });
+  const cats2 = await throwingClient.getCategories(true);
+  assert.equal(cats2.length, 1);
+
+  const configured = configureDefaultCricifyClient({
+    lookupFn: mockLookup,
+    fetchFn: mockFetch,
+  });
+  assert.equal(getDefaultCricifyClient(), configured);
 });

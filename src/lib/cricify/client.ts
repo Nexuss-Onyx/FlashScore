@@ -86,6 +86,7 @@ export interface CricifyClientOptions {
   lookupFn?: LookupAllFn;
   storage?: CricifyConfigStorage;
   storageKey?: string;
+  onCacheWrite?: (key: string, value: unknown) => void;
 }
 
 function normalizeStreamItem(raw: Record<string, unknown>): CricifyStreamItem {
@@ -127,11 +128,13 @@ export class CricifyClient {
   private readonly cache = new Map<string, CacheRecord<unknown>>();
   private readonly lastGood = new Map<string, unknown>();
   private readonly inflight = new Map<string, Promise<unknown>>();
+  private readonly onCacheWrite?: (key: string, value: unknown) => void;
 
   constructor(options: CricifyClientOptions = {}) {
     this.fetchFn = options.fetchFn ?? fetch;
     this.lookupFn = options.lookupFn;
     this.dataTtlMs = options.dataTtlMs ?? 60_000;
+    this.onCacheWrite = options.onCacheWrite;
     this.configManager = new CricifyConfigManager({
       countryCode: options.countryCode,
       ttlMs: options.configTtlMs,
@@ -193,6 +196,11 @@ export class CricifyClient {
         if (hasUsableData) {
           this.cache.set(key, { value, expiresAt: Date.now() + ttlMs });
           this.lastGood.set(key, value);
+          try {
+            this.onCacheWrite?.(key, value);
+          } catch {
+            // never let persistence errors break live fetches
+          }
         }
         return value;
       })

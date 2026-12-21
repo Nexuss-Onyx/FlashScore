@@ -82,6 +82,7 @@ import type {
 } from './src/lib/types.ts';
 import {
   buildCricifyProxyUrl,
+  configureDefaultCricifyClient,
   createCricifyRouter,
   getDefaultCricifyClient,
   isValidCricifySlug,
@@ -156,7 +157,37 @@ const diskCache = new DiskSnapshotCache({
   maxBytes: 2 * 1024 * 1024,
 });
 
-// Hydrate warm scores & standings immediately at boot before network replies
+// Configure shared CricifyClient backed by HDD-friendly atomic disk snapshots
+const cricifyDiskStorage = {
+  getItem: (key: string): string | null => {
+    const rec = diskCache.get<string>(`cricify:${key}`);
+    return rec && typeof rec.data === 'string' && rec.data.length > 0 ? rec.data : null;
+  },
+  setItem: (key: string, value: string): void => {
+    if (value) diskCache.set(`cricify:${key}`, value);
+  },
+  removeItem: (key: string): void => {
+    diskCache.delete(`cricify:${key}`);
+  },
+};
+
+const cricifyClient = configureDefaultCricifyClient({
+  storage: cricifyDiskStorage,
+  onCacheWrite: (key, value) => {
+    if (
+      Array.isArray(value) &&
+      value.length > 0 &&
+      (key === 'cats' ||
+        key === 'eventCats' ||
+        key === 'live_events' ||
+        key.startsWith('cat_channels:'))
+    ) {
+      diskCache.set(`cricify:${key}`, value);
+    }
+  },
+});
+
+// Hydrate warm scores, standings & Cricify directory immediately at boot before network replies
 const hydratedCount = diskCache.load();
 if (hydratedCount > 0) {
   const nowTs = Date.now();
@@ -176,6 +207,8 @@ if (hydratedCount > 0) {
         expiresAt: rec.savedAt + 60_000,
         staleUntil: rec.savedAt + 60 * 60_000,
       });
+    } else if (k.startsWith('cricify:') && Array.isArray(rec.data) && rec.data.length > 0) {
+      cricifyClient.hydrateLastGood(k.slice('cricify:'.length), rec.data);
     }
   }
 }
@@ -1098,6 +1131,7 @@ async function startServer() {
     photoCache.clear();
     upstreamBreaker.reset();
     diskCache.clear();
+    getDefaultCricifyClient().invalidateConfig();
     res.json({ ok: true });
   });
 
@@ -2246,7 +2280,18 @@ async function startServer() {
     // Non-blocking scoreboard warm-up (shares single-flight promise with first incoming request)
     const todayKey = formatDateKey(new Date());
     void Promise.allSettled(LEAGUES.map((l) => fetchLeagueScores(l.slug, todayKey, false)));
+    // Gentle deferred Cricify directory warm-up so Live TV opens instantly on laptop
+    setTimeout(() => {
+      const cricify = getDefaultCricifyClient();
+      void Promise.allSettled([
+        cricify.getCategories(false),
+        cricify.getLiveEvents(undefined, false),
+        cricify.getChannelsByCategory('sports', false),
+      ]);
+    }, 800).unref();
   });
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
 
   const shutdown = () => {
     diskCache.flushNow();
