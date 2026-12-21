@@ -48,7 +48,7 @@ jobs:
           echo "Using NDK_HOME=$NDK_DIR"
           echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
-          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
+          "$SDKMANAGER" "platforms;android-36" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Install JS dependencies
         run: npm install --legacy-peer-deps --no-audit --no-fund
@@ -81,11 +81,11 @@ jobs:
           print("=== ORIGINAL app/build.gradle.kts ===")
           print(gtext)
 
-          # Pin compileSdk=35, targetSdk=35 (avoid preview SDK 37), and minSdk=22 (Android 5.1+)
+          # Pin compileSdk=36 (required by :tauri-android), targetSdk=35 (stable Android 15), and minSdk=22 (Android 5.1+)
           for p in sorted(android_root.rglob("*.gradle.kts")):
               t = p.read_text(encoding="utf-8")
               orig = t
-              t = re.sub(r'\bcompileSdk\s*=\s*\d+', 'compileSdk = 35', t)
+              t = re.sub(r'\bcompileSdk\s*=\s*\d+', 'compileSdk = 36', t)
               t = re.sub(r'\bminSdk\s*=\s*\d+', 'minSdk = 22', t)
               t = re.sub(r'\btargetSdk\s*=\s*\d+', 'targetSdk = 35', t)
               if t != orig:
@@ -145,6 +145,49 @@ jobs:
           text = manifest_path.read_text(encoding="utf-8")
           print("=== ORIGINAL AndroidManifest.xml ===")
           print(text)
+
+          # Ensure xmlns:tools is present and declare tools:overrideLibrary so minSdk=22 merges
+          # cleanly with :tauri-android (whose AAR declares 24) and androidx.webkit/core libs.
+          if 'xmlns:tools=' not in text:
+              text = text.replace(
+                  'xmlns:android="http://schemas.android.com/apk/res/android"',
+                  'xmlns:android="http://schemas.android.com/apk/res/android"\n    xmlns:tools="http://schemas.android.com/tools"',
+                  1,
+              )
+
+          override_libs = [
+              "app.tauri",
+              "app.tauri.plugin",
+              "com.tauri.app",
+              "androidx.webkit",
+              "androidx.activity",
+              "androidx.activity.ktx",
+              "androidx.core",
+              "androidx.core.ktx",
+              "androidx.appcompat",
+              "androidx.appcompat.resources",
+              "androidx.lifecycle.runtime",
+              "androidx.lifecycle.viewmodel",
+              "androidx.lifecycle.process",
+              "androidx.startup",
+              "androidx.profileinstaller",
+          ]
+          # Also scan tauri-android / gen/android for any extra manifest package names
+          for m in android_root.rglob("AndroidManifest.xml"):
+              if m == manifest_path:
+                  continue
+              mt = m.read_text(encoding="utf-8", errors="ignore")
+              pm = re.search(r'package\s*=\s*"([^"]+)"', mt)
+              if pm and pm.group(1) not in override_libs:
+                  override_libs.append(pm.group(1))
+          override_val = ",".join(override_libs)
+          if "<uses-sdk" not in text:
+              text = re.sub(
+                  r'(<manifest\b[^>]*>)',
+                  rf'\1\n    <uses-sdk tools:overrideLibrary="{override_val}" />',
+                  text,
+                  count=1,
+              )
 
           # Ensure INTERNET & ACCESS_NETWORK_STATE permissions and optional device features
           perms = []

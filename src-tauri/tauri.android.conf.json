@@ -10,6 +10,9 @@
   "bundle": {
     "active": true,
     "targets": [],
-    "resources": []
+    "resources": [],
+    "android": {
+      "minSdkVersion": 22
+    }
   }
 }

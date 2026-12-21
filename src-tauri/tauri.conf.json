@@ -44,6 +44,9 @@
       "../dist-server/server.mjs",
       "../dist/**/*"
     ],
+    "android": {
+      "minSdkVersion": 22
+    },
     "linux": {
       "deb": {
         "depends": [
