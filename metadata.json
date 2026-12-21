@@ -1,0 +1,6 @@
+{
+  "name": "FlashScore",
+  "description": "Real-time football scores, live text commentary, tactical lineups, pitch radar, match statistics, and league standings.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
